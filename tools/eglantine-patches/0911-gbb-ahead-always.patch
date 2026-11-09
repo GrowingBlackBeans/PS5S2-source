@@ -1,0 +1,32 @@
+diff --git a/src/core/hle/service/nx2_gsv.h b/src/core/hle/service/nx2_gsv.h
+index 865382f6bd..e91ce1e7fa 100644
+--- a/src/core/hle/service/nx2_gsv.h
++++ b/src/core/hle/service/nx2_gsv.h
+@@ -1977,8 +1977,26 @@ private:
+                                     !system.Host1x().GetSyncpointManager().IsReadyGuest(
+                                         m_previous_fence_id, m_previous_fence_value);
+             WaitForFrame(m_previous_fence_id, m_previous_fence_value);
++            // EDEN_GBB_AHEAD_ALWAYS=1 (GrowingBlackBeans): stay one frame ahead even when the
++            // previous frame was still on the GPU here, instead of also waiting for this one. On
++            // the Kokiri walk the GPU is only 55-67% busy, yet presents waited 5-11 ms a frame:
++            // the extra wait serialises the frame exactly when it is heaviest. With
++            // EDEN_GBB_TRUST_COPY the parser reads submit copies, so a frame ahead is safe for
++            // the command words. The log counts how often the extra wait fires (or would).
++            static const bool ahead_always = [] {
++                const char* v = std::getenv("EDEN_GBB_AHEAD_ALWAYS");
++                return v != nullptr && v[0] == '1';
++            }();
+             if (gpu_behind) {
+-                WaitForFrame(~w[22], w[24]);
++                static u64 behind_count{};
++                if ((++behind_count & (behind_count - 1)) == 0) {
++                    LOG_INFO(Service, "EDEN_GBB_AHEAD: previous frame still on the GPU at {} of {} presents{}",
++                             behind_count, m_presents,
++                             ahead_always ? " (not waiting for this frame)" : " (waiting for this frame too)");
++                }
++                if (!ahead_always) {
++                    WaitForFrame(~w[22], w[24]);
++                }
+             }
+             // EDEN_GBB_UBO_AHEAD=1 (ubo_snapshot.h): the frame's constant buffer copy here, while
+             // the game is still blocked, so the back reads this frame's uniforms, not the next's.
