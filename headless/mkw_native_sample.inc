@@ -147,6 +147,79 @@ void Signal(int, siginfo_t*, void* context) {
 
 // One window: up to `count` samples of worker `target`, 5 ms apart, then the file. False when the
 // thread could not be signalled (the sampler stops for this process, as before).
+// GrowingBlackBeans: the JIT blocks a CPUCore window's samples fell in, so the summarizer can name
+// guest code (sample-<pid>-<window>-<thread>-blocks.bin). Header: magic "MKWBLKS1", blocks known,
+// blocks listed, blocks with code, then per listed block (most samples first) entry, size, guest
+// location (dynarmic's descriptor: pc in the low 56 bits), samples, code bytes kept; then the
+// code of the first <with code> blocks back to back (at most 16 KiB each). A sample belongs to
+// the newest block that covers its pc and was registered before the sample (its highwater), so
+// a reused code page names the block that was there then.
+inline void WriteBlocks(const char* sample_path, unsigned long long taken) {
+    const auto known = std::min<unsigned long long>(block_count.load(std::memory_order_acquire), blocks.size());
+    struct Entry { unsigned long long entry, size, location, index; };
+    std::vector<Entry> table;
+    table.reserve(known);
+    for (unsigned long long i = 0; i < known; ++i) {
+        const auto entry = blocks[i].entry.load(std::memory_order_acquire);
+        if (entry == 0) continue;
+        table.push_back({entry, blocks[i].size.load(), blocks[i].location.load(), i});
+    }
+    std::sort(table.begin(), table.end(), [](const Entry& a, const Entry& b) {
+        return a.entry != b.entry ? a.entry < b.entry : a.index < b.index;
+    });
+    std::vector<unsigned long long> hits(table.size());
+    for (unsigned long long s = 0; s < taken; ++s) {
+        const auto pc = samples[s].pc.load(std::memory_order_relaxed);
+        const auto highwater = samples[s].highwater.load(std::memory_order_relaxed);
+        auto it = std::upper_bound(table.begin(), table.end(), pc,
+                                   [](unsigned long long value, const Entry& e) { return value < e.entry; });
+        long long best = -1;
+        for (int back = 0; back < 64 && it != table.begin(); ++back) {
+            --it;
+            if (pc < it->entry + it->size && it->index < highwater &&
+                (best < 0 || it->index > table[best].index)) best = it - table.begin();
+            if (pc - it->entry > (1ULL << 20)) break;  // no block is that large
+        }
+        if (best >= 0) ++hits[best];
+    }
+    std::vector<size_t> listed;
+    for (size_t i = 0; i < table.size(); ++i) if (hits[i]) listed.push_back(i);
+    std::sort(listed.begin(), listed.end(), [&](size_t a, size_t b) { return hits[a] > hits[b]; });
+    const unsigned long long with_code = std::min<size_t>(listed.size(), 150);
+    std::string path{sample_path};
+    path.replace(path.size() - 4, 4, "-blocks.bin");
+    bool written = false;
+    if (auto* file = std::fopen(path.c_str(), "wb")) {
+        const unsigned long long header[]{0x31534b4c424b574dULL, known, listed.size(), with_code};
+        written = std::fwrite(header, sizeof(header), 1, file) == 1;
+        for (size_t k = 0; k < listed.size() && written; ++k) {
+            const Entry& e = table[listed[k]];
+            const unsigned long long kept = k < with_code ? std::min<unsigned long long>(e.size, 16384) : 0;
+            const unsigned long long row[]{e.entry, e.size, e.location, hits[listed[k]], kept};
+            written = std::fwrite(row, sizeof(row), 1, file) == 1;
+        }
+        // Copied through the crash report probe (a pipe): a code page released since the sample
+        // (EDEN_JIT_PAGE_REUSE) reads as zeros instead of faulting this thread.
+        static unsigned char chunk[4096];
+        for (size_t k = 0; k < with_code && written; ++k) {
+            const Entry& e = table[listed[k]];
+            const auto kept = std::min<unsigned long long>(e.size, 16384);
+            for (unsigned long long at = 0; at < kept && written; at += sizeof(chunk)) {
+                const auto n = std::min<unsigned long long>(kept - at, sizeof(chunk));
+                if (!Eden::Crash::Readable(reinterpret_cast<const void*>(e.entry + at), n)) {
+                    std::memset(chunk, 0, n);
+                } else {
+                    std::memcpy(chunk, reinterpret_cast<const void*>(e.entry + at), n);
+                }
+                written = std::fwrite(chunk, 1, n, file) == n;
+            }
+        }
+        written = std::fclose(file) == 0 && written;
+    }
+    std::fprintf(stderr, "EDEN_SAMPLE blocks known=%llu listed=%zu with_code=%llu file=%s%s\n", known,
+                 listed.size(), with_code, path.c_str(), written ? "" : " not_written");
+}
+
 inline bool SampleWindow(unsigned target, unsigned count, unsigned window) {
     const auto thread = workers[target].thread.load(std::memory_order_acquire);
     if (!thread) {
@@ -188,6 +261,7 @@ inline bool SampleWindow(unsigned target, unsigned count, unsigned window) {
     std::fprintf(stderr, "EDEN_SAMPLE window=%u thread=%s done signals=%u samples=%llu ms=%lld file=%s%s%s\n",
                  window, kWorkerNames[target], sent, taken, elapsed, path, written ? "" : " not_written",
                  failed ? " signal_failed" : "");
+    if (written && target < 6) WriteBlocks(path, taken);  // CPUCore_0..5: JIT code
     state.store(failed ? 93 : 3, std::memory_order_release);
     return !failed;
 }
