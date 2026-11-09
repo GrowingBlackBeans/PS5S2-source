@@ -332,6 +332,11 @@ int main(int argc, char** argv) {
                                   Eden::FileExists(std::string{folder} + "/eboot.bin") ? "yes" : "no",
                                   Eden::FileExists(std::string{folder} + "/ui/fonts/montserrat-medium.pefont") ? "yes" : "no");
         Eden::BootTrace::Line("app folder: %s", Eden::AppDir().c_str());
+        // A freeze writes every thread's place (crash_report.h): no frame for 10 s in a game, or
+        // dump-threads.txt dropped into the app folder.
+        Eden::Crash::StartThreadDump(Eden::AppFile("dump-threads.txt"), [] {
+            return static_cast<std::uint64_t>(Core::g_nx2_present_count.load(std::memory_order_relaxed));
+        });
         std::set_new_handler([] {
             unsigned reason = 0;
             size_t count = 0;

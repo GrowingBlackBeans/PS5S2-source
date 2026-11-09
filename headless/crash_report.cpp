@@ -12,6 +12,7 @@
 #include <ctime>
 #include <fcntl.h>
 #include <fstream>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -542,11 +543,213 @@ void CopyText(char* target, std::size_t size, const char* text) noexcept {
     target[length] = '\0';
 }
 
+// Thread dump on a freeze (StartThreadDump). One thread at a time is asked: the watcher sets the
+// target and its sequence number, signals it, and its handler, on that thread, writes into
+// dump_thread with the same stack scan as the report (Copy, no locks, no allocation).
+constexpr int kDumpSignal = SIGUSR1;
+std::atomic<std::uintptr_t> dump_target{0};
+std::atomic<unsigned> dump_asked{0};     // the request the target answers
+std::atomic<unsigned> dump_answered{0};  // the request answered last
+Text<6 * 1024> dump_thread;              // one thread's answer, written by its handler
+Text<384 * 1024> dump;                   // the whole dump, written by the watcher
+Text<300> dump_path;
+char dump_trigger[300];
+std::uint64_t (*dump_presents)() = nullptr;
+
+// PutCalls into a buffer of the dump's: up to `most` code addresses from 64 KiB of stack.
+template <std::size_t N>
+void PutCallsTo(Text<N>& t, std::uint64_t stack, unsigned most) noexcept {
+    constexpr std::size_t kWords = 8 * 1024;
+    unsigned found = 0;
+    static std::uint64_t words[512];
+    std::uint64_t at = stack & ~std::uint64_t{7};
+    for (std::size_t seen = 0; seen < kWords && found < most;) {
+        const std::size_t bytes = std::min<std::size_t>(4096 - (at & 4095), sizeof(words));
+        if (!Copy(reinterpret_cast<const void*>(at), words, bytes)) break;
+        for (std::size_t i = 0; i < bytes / 8 && found < most; ++i) {
+            const std::uint64_t value = words[i];
+            if (!InCode(value) || value < CodeStart() + 8) continue;
+            unsigned char before[8];
+            const bool checked = Copy(reinterpret_cast<const void*>(value - 8), before, sizeof(before));
+            if (checked && !AfterCall(before)) continue;
+            t.Put("  ");
+            t.Address(value);
+            t.Put(checked ? "\n" : " ?\n");
+            ++found;
+        }
+        at += bytes;
+        seen += bytes / 8;
+    }
+    if (found == 0) t.Put("  no code addresses on the stack\n");
+}
+
+void DumpSignal(int, siginfo_t*, void* context) {
+    const int saved_errno = errno;
+    const unsigned request = dump_asked.load(std::memory_order_acquire);
+    if (dump_target.load(std::memory_order_acquire) == (std::uintptr_t)pthread_self()) {
+        const Registers r = FromContext(context);
+        dump_thread.Clear();
+        dump_thread.Put("  at ");
+        dump_thread.Address(r.rip);
+        dump_thread.Put(" (rsp 0x");
+        dump_thread.Hex(r.rsp, 16);
+        dump_thread.Put(")\n  calls on the stack, most recent first:\n");
+        PutCallsTo(dump_thread, r.rsp, 40);
+        dump_answered.store(request, std::memory_order_release);
+    }
+    errno = saved_errno;
+}
+
+void DumpThreads(const char* why, std::uint64_t presents) noexcept {
+    if (state.load(std::memory_order_acquire) != kIdle) return;  // a crash report is being written
+    const Stamp stamp = LocalNow();
+    dump.Clear();
+    dump.Put("EglantinePS5 thread dump\nversion: ");
+    dump.Put(version);
+    dump.Put("\nwhy: ");
+    dump.Put(why);
+    dump.Put("\npresents: ");
+    dump.Dec(presents);
+    dump.Put("\nsession: ");
+    dump.Put(sessions[session_now.load(std::memory_order_acquire)]);
+    dump.Put("\ncode: 0x");
+    dump.Hex(CodeStart(), 16);
+    dump.Put(" to 0x");
+    dump.Hex(CodeEnd(), 16);
+    dump.Put(" (eboot+offset is an address in the build's llvm-pie.elf; \"?\": not checked against a call)\n");
+    const auto self = (std::uintptr_t)pthread_self();
+    const unsigned count = std::min(named_thread_count.load(std::memory_order_acquire), kNamedThreads);
+    unsigned asked = 0, answered = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const std::uintptr_t thread = named_threads[i].thread.load(std::memory_order_acquire);
+        if (thread == 0 || thread == self) continue;
+        ++asked;
+        dump.Put("\nthread ");
+        dump.Put(named_threads[i].name);
+        dump.Put(" (0x");
+        dump.Hex(thread);
+        dump.Put(")\n");
+        const unsigned request = dump_asked.load(std::memory_order_relaxed) + 1;
+        dump_target.store(thread, std::memory_order_release);
+        dump_asked.store(request, std::memory_order_release);
+        if (pthread_kill((pthread_t)thread, kDumpSignal) != 0) {
+            dump_target.store(0, std::memory_order_release);
+            dump.Put("  could not be signalled (gone?)\n");
+            continue;
+        }
+        bool got = false;
+        for (int wait = 0; wait < 50 && !got; ++wait) {
+            got = dump_answered.load(std::memory_order_acquire) == request;
+            if (!got) Sleep(10000);
+        }
+        dump_target.store(0, std::memory_order_release);
+        if (got) {
+            dump.Put(dump_thread.data);
+            ++answered;
+        } else {
+            dump.Put("  no answer in 500 ms (signals blocked, or not scheduled)\n");
+        }
+    }
+    dump_path.Clear();
+    dump_path.Put(logs);
+    dump_path.Put("/threads-");
+    dump_path.Dec(static_cast<std::uint64_t>(stamp.year), 4);
+    dump_path.Dec(stamp.month, 2);
+    dump_path.Dec(stamp.day, 2);
+    dump_path.Put('-');
+    dump_path.Dec(stamp.hour, 2);
+    dump_path.Dec(stamp.minute, 2);
+    dump_path.Dec(stamp.second, 2);
+    dump_path.Put(".txt");
+    const bool saved = WriteFile(dump_path.data, dump.data, dump.size);
+    // The kernel log, line by line (it survives a console that has to be switched off).
+    static Text<512> line;
+    line.Clear();
+    line.Put("EDEN_THREADS dump why=\"");
+    line.Put(why);
+    line.Put("\" threads=");
+    line.Dec(asked);
+    line.Put(" answered=");
+    line.Dec(answered);
+    line.Put(saved ? " file=" : " file_not_written=");
+    line.Put(dump_path.data);
+    line.Put("\n");
+    Note(line.data);
+    line.Clear();
+    for (std::size_t i = 0; i < dump.size; ++i) {
+        if (line.size == 0) line.Put("EDEN_THREADS ");
+        line.Put(dump.data[i]);
+        if (dump.data[i] == '\n' || line.size > 480) {
+            if (dump.data[i] != '\n') line.Put('\n');
+            Note(line.data);
+            line.Clear();
+        }
+    }
+    if (line.size) {
+        line.Put('\n');
+        Note(line.data);
+    }
+}
+
+void DumpWatcher() {
+    std::uint64_t last = 0;
+    unsigned quiet_ms = 0, stall_dumps = 0;
+    long long trigger_seen = -1;
+    for (;;) {
+        Sleep(500000);
+        if (const char* off = std::getenv("EDEN_THREAD_DUMP"); off && off[0] == '0') continue;
+        const std::uint64_t now = dump_presents ? dump_presents() : 0;
+        struct stat trigger {};
+        if (dump_trigger[0] && stat(dump_trigger, &trigger) == 0) {
+            const long long stamp = static_cast<long long>(trigger.st_mtime) * 1000003 + trigger.st_size;
+            if (stamp != trigger_seen) {
+                trigger_seen = stamp;
+                DumpThreads("dump-threads.txt in the app folder", now);
+            }
+        }
+        // No game frame yet (launcher, loading), or frames moving: nothing to report.
+        if (now == 0 || now != last) {
+            last = now;
+            quiet_ms = 0;
+            stall_dumps = 0;
+            continue;
+        }
+        quiet_ms += 500;
+        // 3 s catches a thread while it is stuck even when the game gives up on a frame after 4 s
+        // and presents again (nx2:vi2 WaitForFrame), which keeps a 10 s quiet from ever coming;
+        // 10 s and 60 s show whether anything moved. At most 12 of these a session.
+        static unsigned stall_dumps_total = 0;
+        static constexpr unsigned kQuietMs[] = {3000, 10000, 60000};
+        static constexpr const char* kQuietWhy[] = {"no frame presented for 3 s", "no frame presented for 10 s",
+                                                     "no frame presented for 60 s"};
+        if (stall_dumps < 3 && quiet_ms >= kQuietMs[stall_dumps] && stall_dumps_total < 12) {
+            DumpThreads(kQuietWhy[stall_dumps], now);
+            ++stall_dumps;
+            ++stall_dumps_total;
+        }
+    }
+}
+
 } // namespace
 
 bool Readable(const void* address, std::size_t bytes) noexcept {
     char buffer[4096];
     return Copy(address, buffer, bytes);
+}
+
+void StartThreadDump(const std::string& trigger, std::uint64_t (*presents)()) {
+    static bool started = false;
+    if (started || !installed) return;  // the stack scan needs Install's pipe
+    started = true;
+    CopyText(dump_trigger, sizeof(dump_trigger), trigger.c_str());
+    dump_presents = presents;
+    struct sigaction action {};
+    action.sa_sigaction = DumpSignal;
+    action.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    const bool handled = sigaction(kDumpSignal, &action, nullptr) == 0;
+    if (handled) std::thread(DumpWatcher).detach();
+    std::fprintf(stderr, "EDEN_THREAD_DUMP installed=%d trigger=%s\n", handled ? 1 : 0, dump_trigger);
 }
 
 void Install(const std::string& logs_folder, const char* app_version, bool restarted) {
@@ -660,4 +863,11 @@ void NoteGpuStalled() noexcept {
 // EglantinePS5 (headless/crash_report.cpp).
 extern "C" void eden_gpu_stalled(void) {
     Eden::Crash::NoteGpuStalled();
+}
+
+// For threads started outside the frontend (the guest memory service's scanner, keeper and swapper,
+// the log flusher): they declare it weak and name themselves, so a crash report or a thread dump
+// (StartThreadDump) can find them.
+extern "C" void eden_crash_name_thread(const char* name) {
+    Eden::Crash::NameThread(name);
 }

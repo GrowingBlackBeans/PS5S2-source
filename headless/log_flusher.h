@@ -16,6 +16,8 @@
 #include <mutex>
 #include <thread>
 
+extern "C" void eden_crash_name_thread(const char* name) __attribute__((weak));
+
 namespace Eden {
 class LogFlusher {
 public:
@@ -52,6 +54,7 @@ public:
 
 private:
     void Run() {
+        if (eden_crash_name_thread) eden_crash_name_thread("LogFlusher");
         for (bool stop = false; !stop;) {
             {
                 std::unique_lock lock{mutex};

@@ -1,0 +1,34 @@
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 5fc1922358..bdd6711540 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -1381,7 +1381,10 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
+     }};
+     VideoCommon::LoadPipelines(stop_loading, pipeline_cache_filename, CACHE_VERSION, load_compute,
+                                load_graphics);
+-    if (device.IsExtMeshShaderSupported()) {
++    // Task/mesh pipelines are stored in their own file whenever they are built, also when they
++    // run as compute (no VK_EXT_mesh_shader: the PS5). Load it then too, or every session builds
++    // them again on the GPU thread (run 46: ~85 mesh pipelines, 2.4 s of a 75 s walk).
++    if (device.IsExtMeshShaderSupported() || (mesh_scratch != nullptr && mesh_scratch->IsValid())) {
+         loading_mesh_file = true;
+         VideoCommon::LoadPipelines(stop_loading, mesh_pipeline_cache_filename, CACHE_VERSION,
+                                    load_compute, load_graphics, true);
+@@ -1513,8 +1516,16 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
+     if (!pipeline) {
+         return nullptr;
+     }
++    // EDEN_NX2_USED_SAVE_S (default 20): how often the used list is saved while new pipelines
++    // appear. Every 2 minutes left out what a session closed without a clean exit used after its
++    // last save: the walk's ~300 pipelines were built on the GPU thread again in every run.
++    static const auto used_save_interval = [] {
++        const char* value = std::getenv("EDEN_NX2_USED_SAVE_S");
++        const long seconds = value != nullptr ? std::strtol(value, nullptr, 10) : 20;
++        return std::chrono::seconds{seconds > 0 ? seconds : 20};
++    }();
+     if (used_this_session.insert(pipeline.get()).second &&
+-        std::chrono::steady_clock::now() - used_pipelines_saved > std::chrono::minutes{2}) {
++        std::chrono::steady_clock::now() - used_pipelines_saved > used_save_interval) {
+         SaveUsedPipelines();
+     }
+     if (current_pipeline) {

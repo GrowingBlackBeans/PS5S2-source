@@ -1,0 +1,58 @@
+diff -ru a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp	2026-11-07 23:43:00.195334010 +0000
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp	2026-11-07 23:43:00.204334010 +0000
+@@ -57,6 +57,7 @@
+ #include "video_core/texture_cache/texture_cache_base.h"
+ #include "video_core/vulkan_common/vulkan_device.h"
+ #include "video_core/vulkan_common/vulkan_wrapper.h"
++#include "video_core/nx2.h"
+ #include "video_core/nx2_profile.h"
+ #include "video_core/query_dma.h"
+ #include "video_core/zpass_cut.h"
+@@ -1717,7 +1718,7 @@
+ }
+ 
+ bool RasterizerVulkan::MustFlushRegion(DAddr addr, u64 size, VideoCommon::CacheType which) {
+-    if ((True(which & VideoCommon::CacheType::BufferCache))) {
++    if ((True(which & VideoCommon::CacheType::BufferCache)) && MayBeGpuModified(addr, size)) {
+         std::scoped_lock lock{buffer_cache.mutex};
+         if (buffer_cache.IsRegionGpuModified(addr, size)) {
+             return true;
+@@ -1732,6 +1733,24 @@
+     }
+     return false;
+ }
++
++bool RasterizerVulkan::MayBeGpuModified(DAddr addr, u64 size) {
++    // From Frizti/Lichii 6247fd5126. Every range the buffer cache records as GPU-modified also
++    // marks its pages GPU-written (buffer_cache.h: the copy path and the GPU-write path; bits that
++    // never clear), so pages without the bit need no look under its mutex. The split's front asks
++    // this before each macro DMA read, and the back holds the mutex through each draw.
++    if (!Tegra::g_nx2_ampere.load(std::memory_order_relaxed) || size == 0) {
++        return true;
++    }
++    const DAddr last = addr + size - 1;
++    for (DAddr page = addr >> Tegra::Nx2WrittenPageBits; page <= (last >> Tegra::Nx2WrittenPageBits);
++         ++page) {
++        if (Tegra::Nx2IsGpuWritten(page << Tegra::Nx2WrittenPageBits)) {
++            return true;
++        }
++    }
++    return false;
++}
+ 
+ bool RasterizerVulkan::HasPendingQueries(DAddr addr, u64 size) {
+     return query_cache.IsRegionGpuModified(addr, size);
+diff -ru a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h	2026-11-07 23:43:00.276334010 +0000
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h	2026-11-07 23:43:00.285334010 +0000
+@@ -173,6 +173,9 @@
+                                                             u32 pixel_stride);
+ 
+ private:
++    /// False when no page of the range was ever written by the GPU through the buffer cache.
++    bool MayBeGpuModified(DAddr addr, u64 size);
++
+     static constexpr const u64 NEEDS_D24[] = {
+         0x01006A800016E000ULL, // SSBU
+         0x0100E95004038000ULL, // XC2

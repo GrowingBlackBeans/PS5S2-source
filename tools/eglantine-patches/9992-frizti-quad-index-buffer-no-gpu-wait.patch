@@ -1,0 +1,50 @@
+From a20c9a969c74c5f03e00d36655a4972e0654281a Mon Sep 17 00:00:00 2001
+From: Frizti <FriztiMouche@gmail.com>
+Date: Fri, 6 Nov 2026 02:16:44 +0100
+Subject: [PATCH] vulkan: don't wait for the GPU to grow the quad index buffer
+
+From Hydro74000/Edlws 034668a14e (Hydro74000). The old buffer is kept
+until the GPU is done with the current tick instead of finishing the
+GPU, and the buffer grows by at least 1.5x.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/video_core/renderer_vulkan/vk_buffer_cache.cpp | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/src/video_core/renderer_vulkan/vk_buffer_cache.cpp b/src/video_core/renderer_vulkan/vk_buffer_cache.cpp
+index 61e506fafd..924ead3faf 100644
+--- a/src/video_core/renderer_vulkan/vk_buffer_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_buffer_cache.cpp
+@@ -171,13 +171,21 @@ class QuadIndexBuffer {
+     virtual ~QuadIndexBuffer() = default;
+ 
+     void UpdateBuffer(u32 num_indices_) {
++        while (!retired_buffers.empty() && scheduler.IsFree(retired_buffers.front().first)) {
++            retired_buffers.erase(retired_buffers.begin());
++        }
+         if (num_indices_ <= num_indices) {
+             return;
+         }
+ 
+-        scheduler.Finish();
++        // Commands recorded so far may still use the old buffer: it stays until the GPU is past
++        // them. Waiting for the GPU here stalled the thread ~150 ms in the middle of a load.
++        if (buffer) {
++            retired_buffers.emplace_back(scheduler.CurrentTick(), std::move(buffer));
++        }
+ 
+-        num_indices = num_indices_;
++        // Grown by at least half, so that a draw count creeping up doesn't redo this every time.
++        num_indices = (std::max)(num_indices_, num_indices + num_indices / 2);
+         index_type = IndexTypeFromNumElements(device, num_indices);
+ 
+         const u32 num_quads = GetQuadsNum(num_indices);
+@@ -268,6 +276,7 @@ class QuadIndexBuffer {
+     StagingBufferPool& staging_pool;
+ 
+     vk::Buffer buffer{};
++    std::vector<std::pair<u64, vk::Buffer>> retired_buffers; ///< GPU tick that frees each one
+     MemoryCommit memory_commit{};
+     VkIndexType index_type{};
+     u32 num_indices = 0;

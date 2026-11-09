@@ -1,0 +1,100 @@
+diff --git a/src/video_core/nx2_profile.h b/src/video_core/nx2_profile.h
+index 46e0cb6989..3e6ba0ab26 100644
+--- a/src/video_core/nx2_profile.h
++++ b/src/video_core/nx2_profile.h
+@@ -3,6 +3,8 @@
+ 
+ #pragma once
+ 
++#include <utility>
++
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -97,6 +99,10 @@ struct ThreadData {
+     std::array<u64, 8> counters{}; ///< See Counter
+     u64 child_ns{};    ///< Time of the zones nested in the current one
+     u64 window_start{};
++    /// The current frame's exclusive time and calls per zone (FrameMark), and when it began.
++    std::array<u64, static_cast<size_t>(Zone::Count)> frame_ns{};
++    std::array<u64, static_cast<size_t>(Zone::Count)> frame_count{};
++    u64 frame_start{};
+ };
+ 
+ inline thread_local ThreadData t_data;
+@@ -136,6 +142,8 @@ public:
+         const auto index = static_cast<size_t>(zone);
+         data.exclusive_ns[index] += elapsed - data.child_ns;
+         ++data.count[index];
++        data.frame_ns[index] += elapsed - data.child_ns;
++        ++data.frame_count[index];
+         data.child_ns = parent_child_ns + elapsed;
+         if (t_place != nullptr) {
+             t_place->zone.store(parent_zone, std::memory_order_relaxed);
+@@ -252,6 +260,54 @@ inline void Report(const char* thread_name = "GPU thread") {
+     data.window_start = now;
+ }
+ 
++/// Called by the thread that runs the rasterizer once per guest frame (RasterizerVulkan::
++/// TickFrame). A frame of EDEN_NX2_SLOW_FRAME_MS (default 150) or more logs its wall time and its
++/// biggest zones (exclusive time, calls), at most 300 lines a session.
++inline void FrameMark(const char* thread_name) {
++    if (!Enabled()) {
++        return;
++    }
++    auto& data = t_data;
++    const u64 now = Now();
++    if (data.frame_start == 0) {
++        data.frame_start = now;
++        data.frame_ns = {};
++        data.frame_count = {};
++        return;
++    }
++    static const u64 threshold_ns = [] {
++        const char* value = std::getenv("EDEN_NX2_SLOW_FRAME_MS");
++        const unsigned long ms = value != nullptr ? std::strtoul(value, nullptr, 10) : 150;
++        return static_cast<u64>(ms != 0 ? ms : 150) * 1'000'000ULL;
++    }();
++    static u32 logged{};
++    const u64 wall = now - data.frame_start;
++    if (wall >= threshold_ns && logged < 300) {
++        ++logged;
++        u64 zoned{};
++        std::array<std::pair<u64, size_t>, static_cast<size_t>(Zone::Count)> order{};
++        for (size_t i = 0; i < order.size(); ++i) {
++            if (i != 0) {
++                zoned += data.frame_ns[i];
++            }
++            order[i] = {data.frame_ns[i], i};
++        }
++        order[0].first = wall > zoned ? wall - zoned : 0; // in no zone
++        std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
++        std::string line;
++        for (size_t k = 0; k < 8 && order[k].first >= 1'000'000ULL; ++k) {
++            const size_t i = order[k].second;
++            line += fmt::format(" | {} {:.0f} ms ({})", zone_names[i],
++                                static_cast<double>(order[k].first) / 1e6, data.frame_count[i]);
++        }
++        LOG_INFO(HW_GPU, "Slow frame on {}: {:.0f} ms{}", thread_name, static_cast<double>(wall) / 1e6,
++                 line);
++    }
++    data.frame_ns = {};
++    data.frame_count = {};
++    data.frame_start = now;
++}
++
+ /// For the watchdog: each GPU thread that has not gone round its loop for 5 s or more, and the
+ /// zone it is in ("idle" or "split wait": waiting for work). Empty while the profile is off.
+ inline std::string StoppedPlaces() {
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 597b51a3ba..fee2579a6d 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2052,6 +2052,7 @@ void RasterizerVulkan::FlushCommands() {
+ }
+ 
+ void RasterizerVulkan::TickFrame() {
++    VideoCommon::Nx2Profile::FrameMark("the GPU back thread");
+     draw_counter = 0;
+     pipeline_cache.TickFrame();
+     guest_descriptor_queue.TickFrame();

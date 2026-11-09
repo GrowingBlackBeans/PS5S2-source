@@ -77,4 +77,12 @@ void SetSession(const std::string& text, bool game) noexcept;
 
 // For the checks (tools/check-crash-report.py).
 bool Readable(const void* address, std::size_t bytes) noexcept;
+
+// Thread dump on a freeze: when a game has presented no frame for 3 s (and again at 10 s and 60 s,
+// at most 12 such dumps a session), or
+// when the file at `trigger` appears or changes, every named thread is interrupted in turn and
+// writes where it is and the code addresses on its stack, to logs/threads-*.txt and the kernel log,
+// in the crash report's address format (tools/symbolize-crash.py). `presents` reads the game's
+// present count (0 before its first frame). EDEN_THREAD_DUMP=0 turns it off.
+void StartThreadDump(const std::string& trigger, std::uint64_t (*presents)());
 } // namespace Eden::Crash

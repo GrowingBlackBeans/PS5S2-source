@@ -1,0 +1,982 @@
+diff --git a/src/video_core/dma_pusher.cpp b/src/video_core/dma_pusher.cpp
+index 2f5501d916..bf24917bc7 100644
+--- a/src/video_core/dma_pusher.cpp
++++ b/src/video_core/dma_pusher.cpp
+@@ -61,6 +61,23 @@ bool WritesMemory(Engines::EngineInterface* engine, Engines::EngineTypes type, u
+     return false;
+ }
+ 
++// EDEN_NX2_DMA_SNAPSHOT: 3D methods that write guest memory when the back runs them (reports,
++// inline uploads, constant buffer data) or may (macros), for 3D engines whose macros the front
++// does not run: the front can't tell where, so they end every macro DMA read snapshot.
++bool Raw3DWritesMemory(u32 method, u32 count) {
++    using Engines::Maxwell3D;
++    constexpr u32 cb_data = MAXWELL3D_REG_INDEX(const_buffer.buffer);
++    for (u32 i = 0; i < count; ++i) {
++        const u32 current = method + i;
++        if (current >= MacroRegistersStart || (current >= cb_data && current < cb_data + 16) ||
++            current == MAXWELL3D_REG_INDEX(report_semaphore.query) ||
++            current == MAXWELL3D_REG_INDEX(launch_dma) || current == MAXWELL3D_REG_INDEX(inline_data)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ // EDEN_NX2_FETCH_COUNT=1, after kraibse's 2c9263140d (Djihads80/Eglantine): where each entry's
+ // words came from, and how often the words the parser got differ from the words at submit. An
+ // entry read live, or a copy read again after submit, is how a ring the game already refilled gets
+@@ -756,6 +773,99 @@ bool DmaPusher::WantsSegment() const {
+            (engine == Engines::EngineTypes::Maxwell3D && dma_state.method >= MacroRegistersStart);
+ }
+ 
++void DmaPusher::NoteUnrangedEngineWrite(VideoCommon::GpuSplit& split,
++                                        Engines::EngineInterface* engine, u32 subchannel,
++                                        u32 method, u32 count, bool front_3d) {
++    (void)engine;
++    const auto type = subchannel_type[subchannel];
++    if (type == Engines::EngineTypes::KeplerMemory || type == Engines::EngineTypes::Fermi2D) {
++        split.NoteUnrangedWriter(VideoCommon::GpuSplit::Unranged::Engine);
++    } else if (type == Engines::EngineTypes::Maxwell3D && !front_3d &&
++               Raw3DWritesMemory(method, count)) {
++        split.NoteUnrangedWriter(VideoCommon::GpuSplit::Unranged::Raw3D);
++    }
++}
++
++// EDEN_NX2_DMA_SNAPSHOT: the front's copy of a GPU copy engine's registers, as sent.
++void DmaPusher::ShadowCopyRegisters(Engines::EngineInterface* engine, u32 method, u32 argument) {
++    if (method >= CopyShadow::Words) {
++        return;
++    }
++    auto& shadow = copy_shadows[engine];
++    shadow.regs[method] = argument;
++    shadow.known[method] = true;
++}
++
++// A launch_dma just sent: note what the copy writes, as MaxwellDMA::Launch and ReleaseSemaphore
++// do it, or count it as writing anything when the front can't tell.
++void DmaPusher::NoteCopyWrite(VideoCommon::GpuSplit& split, Engines::EngineInterface* engine,
++                              u32 launch) {
++    using Unranged = VideoCommon::GpuSplit::Unranged;
++    split.NoteListWriter();
++    auto& shadow = copy_shadows[engine];
++    const auto known = [&shadow](std::initializer_list<u32> words) {
++        for (const u32 word : words) {
++            if (!shadow.known[word]) {
++                return false;
++            }
++        }
++        return true;
++    };
++    const auto address = [&shadow](u32 upper) {
++        return (GPUVAddr{shadow.regs[upper] & 0xff} << 32) | shadow.regs[upper + 1];
++    };
++    // Register words (byte offset / 4): semaphore 0x90, offset_out 0x102, pitch_out 0x105,
++    // line_length_in 0x106, line_count 0x107, remap_const 0x1c0.
++    const auto note = [&](GPUVAddr begin, u64 size) {
++        if (size == 0) {
++            return true;
++        }
++        const auto device = memory_manager.GpuToCpuAddress(begin);
++        if (!device || memory_manager.GpuToCpuAddress(begin + size - 1) != *device + size - 1) {
++            return false;
++        }
++        split.NoteMemoryWrite(*device, size);
++        return true;
++    };
++    const bool multi_line = (launch >> 9) & 1;
++    const bool dst_pitch = (launch >> 8) & 1;
++    const bool remap = (launch >> 10) & 1;
++    bool ranged = known({0x102, 0x103, 0x106});
++    if (ranged) {
++        const GPUVAddr out = address(0x102);
++        const u64 length = shadow.regs[0x106];
++        if (multi_line) {
++            if (!dst_pitch || !known({0x105, 0x107})) {
++                ranged = false; // block linear destination: its extent needs the full parameters
++            } else {
++                const s32 pitch = static_cast<s32>(shadow.regs[0x105]);
++                const u64 lines = std::max<u32>(shadow.regs[0x107], 1);
++                // With remapping line_length_in counts pixels (up to 16 bytes each); the
++                // engine itself writes pitch_out * line_count bytes for a block linear source.
++                const u64 row = std::max<u64>(remap ? length * 16 : length, static_cast<u64>(pitch));
++                ranged = pitch >= 0 && note(out, static_cast<u64>(pitch) * (lines - 1) + row);
++            }
++        } else {
++            // Single line: a buffer copy or clear of up to line_length_in elements (remapped
++            // components up to 16 bytes), or a 16-byte-granular pitch/block-linear conversion
++            // within 512-byte blocks.
++            const u64 bytes = remap ? length * 16 : length;
++            const GPUVAddr begin = out & ~GPUVAddr{0x1ff};
++            const GPUVAddr end = (out + bytes + 0x1ff) & ~GPUVAddr{0x1ff};
++            ranged = note(begin, end - begin);
++        }
++    }
++    // Bits 4:3 semaphore type: 1 and 2 release one or four words at semaphore.address.
++    if (((launch >> 3) & 3) != 0) {
++        if (!known({0x90, 0x91}) || !note(address(0x90), 16)) {
++            ranged = false;
++        }
++    }
++    if (!ranged) {
++        split.NoteUnrangedWriter(Unranged::Copy);
++    }
++}
++
+ void DmaPusher::CallMethod(u32 argument) {
+     if (g_semaphore_watch != 0) [[unlikely]] {
+         WatchArgument(dma_state.method, argument);
+@@ -778,9 +888,20 @@ void DmaPusher::CallMethod(u32 argument) {
+         const bool writer = split.Active() &&
+                             WritesMemory(subchannel, subchannel_type[dma_state.subchannel],
+                                          dma_state.method, 1);
++        bool front_3d = false;
++        const bool copy_engine = split.Active() &&
++                                 subchannel_type[dma_state.subchannel] == Engines::EngineTypes::MaxwellDMA;
++        if (copy_engine) {
++            ShadowCopyRegisters(subchannel, dma_state.method, argument);
++        }
+         SCOPE_EXIT {
+-            if (writer) {
++            if (writer && copy_engine && dma_state.method == CopyLaunchMethod) {
++                NoteCopyWrite(split, subchannel, argument);
++            } else if (writer) {
+                 split.NoteWriter();
++            } else if (split.Active()) {
++                NoteUnrangedEngineWrite(split, subchannel, dma_state.subchannel, dma_state.method, 1,
++                                        front_3d);
+             }
+         };
+         if (split.Active()) {
+@@ -790,6 +911,7 @@ void DmaPusher::CallMethod(u32 argument) {
+                 if (type == Engines::EngineTypes::Maxwell3D) {
+                     auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(subchannel);
+                     if (maxwell3d->GetNativeMacroEngine().native_turing) {
++                        front_3d = true;
+                         maxwell3d->FrontCallMethod(system, split, dma_state.method, argument,
+                                                    dma_state.is_last_call);
+                         return;
+@@ -837,9 +959,21 @@ void DmaPusher::CallMultiMethod(const u32* base_start, u32 num_methods) {
+         const bool writer = split.Active() &&
+                             WritesMemory(subchannel, subchannel_type[dma_state.subchannel],
+                                          dma_state.method, dma_state.non_incrementing ? 1 : num_methods);
++        bool front_3d = false;
++        // Several launches in one call can't each be ranged after the fact: as anything.
++        const bool copy_engine = split.Active() &&
++                                 subchannel_type[dma_state.subchannel] == Engines::EngineTypes::MaxwellDMA;
++        if (copy_engine && num_methods != 0) {
++            ShadowCopyRegisters(subchannel, dma_state.method, base_start[num_methods - 1]);
++        }
+         SCOPE_EXIT {
+-            if (writer) {
++            if (writer && copy_engine && dma_state.method == CopyLaunchMethod && num_methods == 1) {
++                NoteCopyWrite(split, subchannel, base_start[0]);
++            } else if (writer) {
+                 split.NoteWriter();
++            } else if (split.Active()) {
++                NoteUnrangedEngineWrite(split, subchannel, dma_state.subchannel, dma_state.method,
++                                        dma_state.non_incrementing ? 1 : num_methods, front_3d);
+             }
+         };
+         if (split.Active()) {
+@@ -849,6 +983,7 @@ void DmaPusher::CallMultiMethod(const u32* base_start, u32 num_methods) {
+                 if (type == Engines::EngineTypes::Maxwell3D) {
+                     auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(subchannel);
+                     if (maxwell3d->GetNativeMacroEngine().native_turing) {
++                        front_3d = true;
+                         maxwell3d->FrontCallMultiMethod(system, split, dma_state.method, base_start,
+                                                         num_methods, dma_state.method_count);
+                         return;
+diff --git a/src/video_core/dma_pusher.h b/src/video_core/dma_pusher.h
+index 1c80bb6962..47a1aac221 100644
+--- a/src/video_core/dma_pusher.h
++++ b/src/video_core/dma_pusher.h
+@@ -6,6 +6,10 @@
+ 
+ #pragma once
+ 
++#include <unordered_map>
++
++#include <bitset>
++
+ #include <array>
+ #include <atomic>
+ #include <condition_variable>
+@@ -26,6 +30,10 @@ namespace Core {
+ class System;
+ }
+ 
++namespace VideoCommon {
++class GpuSplit;
++}
++
+ namespace Tegra {
+ 
+ namespace Control {
+@@ -206,6 +214,19 @@ private:
+     void SetState(const CommandHeader& command_header);
+ 
+     void CallMethod(u32 argument);
++    /// EDEN_NX2_DMA_SNAPSHOT: notes methods that write memory where the front can't tell.
++    void NoteUnrangedEngineWrite(VideoCommon::GpuSplit& split, Engines::EngineInterface* engine,
++                                 u32 subchannel, u32 method, u32 count, bool front_3d);
++    /// EDEN_NX2_DMA_SNAPSHOT: GPU copies (MaxwellDMA) as ranged writes.
++    static constexpr u32 CopyLaunchMethod = 0xc0; ///< MaxwellDMA launch_dma
++    struct CopyShadow {
++        static constexpr u32 Words = 0x200;
++        std::array<u32, Words> regs{};
++        std::bitset<Words> known;
++    };
++    std::unordered_map<const Engines::EngineInterface*, CopyShadow> copy_shadows;
++    void ShadowCopyRegisters(Engines::EngineInterface* engine, u32 method, u32 argument);
++    void NoteCopyWrite(VideoCommon::GpuSplit& split, Engines::EngineInterface* engine, u32 launch);
+     void CallMultiMethod(const u32* base_start, u32 num_methods);
+     [[nodiscard]] bool WantsSegment() const;
+     void ReportUnboundSubchannel();
+diff --git a/src/video_core/engines/maxwell_3d.cpp b/src/video_core/engines/maxwell_3d.cpp
+index ae9c92d05d..c68539768d 100644
+--- a/src/video_core/engines/maxwell_3d.cpp
++++ b/src/video_core/engines/maxwell_3d.cpp
+@@ -12,6 +12,8 @@
+ #include <cstring>
+ #include <limits>
+ #include <optional>
++#include <unordered_map>
++#include <vector>
+ #include <string_view>
+ #include "common/assert.h"
+ #include "common/bit_util.h"
+@@ -992,6 +994,11 @@ struct Maxwell3D::FrontState {
+     /// then can it have a deferred instanced draw to issue at the end of a macro.
+     bool draw_pending{true};
+     bool skip_same{}; ///< SkipSameValueWrites() && FrontSkipSame(), read once
++    /// EDEN_NX2_DMA_SNAPSHOT: the bytes of the current inline upload sent so far.
++    u64 upload_offset{};
++    /// EDEN_NX2_DMA_SNAPSHOT: device pages a drained macro DMA read flushed whole, and the split
++    /// position right after. Cleared past 8192 pages.
++    std::unordered_map<u64, u64> dma_snapshots;
+ };
+ 
+ namespace {
+@@ -1060,6 +1067,20 @@ bool FrontSkipSame() {
+     return skip;
+ }
+ 
++// EDEN_NX2_DMA_SNAPSHOT: 0 off (default), 9 on, 10 on and every skipped read checked.
++int DmaSnapshotMode() {
++    static const int mode = [] {
++        const char* value = std::getenv("EDEN_NX2_DMA_SNAPSHOT");
++        return value == nullptr ? 0 : std::atoi(value);
++    }();
++    return mode;
++}
++bool WritesGuestMemory3D(u32 method) {
++    constexpr u32 cb_data = MAXWELL3D_REG_INDEX(const_buffer.buffer);
++    return (method >= cb_data && method < cb_data + 16) ||
++           method == MAXWELL3D_REG_INDEX(report_semaphore.query) ||
++           method == MAXWELL3D_REG_INDEX(launch_dma) || method == MAXWELL3D_REG_INDEX(inline_data);
++}
+ } // Anonymous namespace
+ 
+ Maxwell3D::FrontState& Maxwell3D::Front(Core::System& system, VideoCommon::GpuSplit& split) {
+@@ -1098,6 +1119,7 @@ void Maxwell3D::FrontWrite(VideoCommon::GpuSplit& split, FrontState& fs, u32 met
+     if (Profile::Enabled()) [[unlikely]] {
+         Profile::Add(Profile::Counter::MethodWrites, 1);
+     }
++    const u32 cb_offset = fs.regs[MAXWELL3D_REG_INDEX(const_buffer.offset)];
+     if (method == MAXWELL3D_REG_INDEX(shadow_ram_control) && FrontVerifyEnabled()) [[unlikely]] {
+         fs.control_writes[fs.control_count++ % fs.control_writes.size()] = {
+             argument, static_cast<u32>(fs.control), from_macro ? 2U : 1U};
+@@ -1154,6 +1176,9 @@ void Maxwell3D::FrontWrite(VideoCommon::GpuSplit& split, FrontState& fs, u32 met
+     } else {
+         split.Method(this, method, argument, is_last_call, nullptr);
+     }
++    if (WritesGuestMemory3D(method)) {
++        FrontNoteMemoryWrite(split, fs, method, cb_offset, 1);
++    }
+ }
+ 
+ void Maxwell3D::FrontCallMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
+@@ -1188,6 +1213,7 @@ void Maxwell3D::FrontCallMultiMethod(Core::System& system, VideoCommon::GpuSplit
+     }
+     // What CallMultiMethod does to the registers on the back, then one entry for all the words.
+     constexpr u32 cb_data = MAXWELL3D_REG_INDEX(const_buffer.buffer);
++    const u32 cb_offset = fs.regs[MAXWELL3D_REG_INDEX(const_buffer.offset)];
+     const auto tracked = [&fs] {
+         return fs.control == Regs::ShadowRamControl::Track ||
+                fs.control == Regs::ShadowRamControl::TrackWithFilter;
+@@ -1259,6 +1285,17 @@ void Maxwell3D::FrontCallMultiMethod(Core::System& system, VideoCommon::GpuSplit
+         }
+     }
+     split.MultiMethod(this, method, base_start, amount, methods_pending, nullptr);
++    if (amount != 0 && WritesGuestMemory3D(method)) {
++        // Constant buffer and upload words: one range for the run. Other methods: each word.
++        if ((method >= cb_data && method < cb_data + 16) ||
++            method == MAXWELL3D_REG_INDEX(inline_data)) {
++            FrontNoteMemoryWrite(split, fs, method, cb_offset, amount);
++        } else {
++            for (u32 i = 0; i < amount; ++i) {
++                FrontNoteMemoryWrite(split, fs, method, cb_offset, 1);
++            }
++        }
++    }
+ }
+ 
+ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split,
+@@ -1314,6 +1351,63 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
+ #endif
+ }
+ 
++void Maxwell3D::FrontNoteMemoryWrite(VideoCommon::GpuSplit& split, FrontState& fs, u32 method,
++                                     u32 cb_offset, u32 count) {
++    // EDEN_NX2_DMA_SNAPSHOT. `cb_offset`: the constant buffer offset before these words.
++    constexpr u32 cb_data = MAXWELL3D_REG_INDEX(const_buffer.buffer);
++    const auto note = [&](GPUVAddr address, u64 size) {
++        if (size == 0) {
++            return;
++        }
++        const auto device = memory_manager.GpuToCpuAddress(address);
++        if (!device || memory_manager.GpuToCpuAddress(address + size - 1) != *device + size - 1) {
++            // Unmapped writes nothing; a range across mappings is noted as anything.
++            if (device || memory_manager.GpuToCpuAddress(address + size - 1)) {
++                split.NoteUnrangedWriter(VideoCommon::GpuSplit::Unranged::Huge);
++            }
++            return;
++        }
++        split.NoteMemoryWrite(*device, size);
++    };
++    if (method >= cb_data && method < cb_data + 16) {
++        constexpr u32 cb = MAXWELL3D_REG_INDEX(const_buffer);
++        const GPUVAddr address = (GPUVAddr{fs.regs[cb + 1]} << 32) | fs.regs[cb + 2];
++        note(address + cb_offset, u64{count} * sizeof(u32));
++        return;
++    }
++    if (method == MAXWELL3D_REG_INDEX(report_semaphore.query)) {
++        constexpr u32 base = MAXWELL3D_REG_INDEX(report_semaphore);
++        note((GPUVAddr{fs.regs[base]} << 32) | fs.regs[base + 1], 16);
++        return;
++    }
++    constexpr u32 base = MAXWELL3D_REG_INDEX(upload);
++    const u64 line_length = fs.regs[base];
++    const u64 lines = std::max(fs.regs[base + 1], 1U);
++    const u64 pitch = std::max<u64>(fs.regs[base + 4], line_length);
++    const GPUVAddr address = (GPUVAddr{fs.regs[base + 2]} << 32) | fs.regs[base + 3];
++    const u32 launch = fs.regs[MAXWELL3D_REG_INDEX(launch_dma)];
++    const bool linear = (launch & 1) != 0;
++    if (method == MAXWELL3D_REG_INDEX(launch_dma)) {
++        // Bits 5:4 completion type, 2 releases a semaphore.
++        if (((launch >> 4) & 3) == 2) {
++            split.NoteUnrangedWriter(VideoCommon::GpuSplit::Unranged::UploadRelease);
++        }
++        fs.upload_offset = 0;
++        return;
++    }
++    // inline_data: a linear single-line upload writes the words at its offset; others anywhere
++    // in their whole range (a block linear one: as anything).
++    if (linear && lines == 1) {
++        const u64 room = fs.upload_offset < line_length ? line_length - fs.upload_offset : 0;
++        note(address + fs.upload_offset, std::min<u64>(u64{count} * sizeof(u32), room));
++    } else if (linear) {
++        note(address, pitch * (lines - 1) + line_length);
++    } else {
++        split.NoteUnrangedWriter(VideoCommon::GpuSplit::Unranged::Huge);
++    }
++    fs.upload_offset += count * sizeof(u32);
++}
++
+ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 macro, u32 method,
+                              u32 count) {
+     // The words may be written by methods still queued for the back (indirect draw arguments
+@@ -1324,6 +1418,13 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
+     const u32 ram = fs.regs[0x156];
+     const u32 words = std::min<u32>(count, 0x1000);
+     const size_t read_bytes = size_t{words} * sizeof(u32);
++    // A skipped read needs no report flush (EDEN_NX2_QUERY_DMA_SYNC): it is taken only when the
++    // query cache lists no report there. The drained path flushes as before.
++    if (DmaSnapshotMode() >= 9 && words != 0 && !VideoCommon::QueryDma::TraceEnabled() &&
++        VideoCommon::QueryDma::SyncMode() != 1 &&
++        FrontDmaSnapshot(split, fs, macro, method, source, ram, words)) {
++        return;
++    }
+     if (VideoCommon::Nx2Profile::Enabled()) {
+         VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::DmaReadBytes, read_bytes);
+     }
+@@ -1356,6 +1457,120 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
+     }
+ }
+ 
++// EDEN_NX2_DMA_SNAPSHOT (after Frizti 8ac3666f7b, EvilOOT's dma-snapshot fix). Ocarina reads an
++// occlusion report for each object with a macro (MME_DMA_READ_FIFOED), tens of thousands of times
++// a second, and each read drained the back: the front and the back took turns. A drained read now
++// flushes its whole device pages and remembers the split position; later reads of those pages
++// skip the drain while nothing sent since may write them (GpuSplit::WrittenSinceReason) and the
++// query cache lists no report there. Mode 10 also drains, reads again and logs differences.
++// Returns false when the read takes the usual path.
++bool Maxwell3D::FrontDmaSnapshot(VideoCommon::GpuSplit& split, FrontState& fs, u32 macro,
++                                 u32 method, GPUVAddr source, u32 ram, u32 words) {
++    const size_t read_bytes = size_t{words} * sizeof(u32);
++    const auto device = memory_manager.GpuToCpuAddress(source);
++    if (!device ||
++        memory_manager.GpuToCpuAddress(source + read_bytes - 1) != *device + read_bytes - 1) {
++        return false;
++    }
++    struct Stats {
++        u64 hits{}, misses{}, differences{}, checked{};
++        std::array<u64, 5> reasons{}; // new page, compute/copy, unranged, noted range, listed report
++        std::array<u64, static_cast<size_t>(VideoCommon::GpuSplit::Unranged::Count)> unranged{};
++        std::chrono::steady_clock::time_point logged{std::chrono::steady_clock::now()};
++    };
++    static Stats stats;
++    const u64 first_page = *device >> 12;
++    const u64 last_page = (*device + read_bytes - 1) >> 12;
++    u32 reason = 5;
++    for (u64 page = first_page; page <= last_page && reason == 5; ++page) {
++        const auto it = fs.dma_snapshots.find(page);
++        if (it == fs.dma_snapshots.end()) {
++            reason = 0;
++        } else if (const u32 why = split.WrittenSinceReason(it->second, *device, read_bytes); why != 0) {
++            reason = why;
++            if (why == 2) {
++                ++stats.unranged[static_cast<size_t>(split.LastUnrangedSource())];
++            }
++        }
++    }
++    // A report's value is up to 8 bytes, listed by its first 4: look 12 bytes back. A listed
++    // report may not be in guest memory yet: take the drained path.
++    if (reason == 5 && rasterizer->HasCachedReports(*device - 12, u64{read_bytes} + 12)) {
++        reason = 4;
++    }
++    thread_local std::vector<u32> snap;
++    snap.resize(words);
++    const auto drained_read = [&](GPUVAddr flush_begin, size_t flush_bytes) {
++        split.Defer([this, memory = &memory_manager, macro, method, source, read_bytes, flush_begin,
++                     flush_bytes] {
++            VideoCommon::QueryDma::BeforeRead(*memory, *rasterizer, macro, method, source, read_bytes);
++            if (memory->IsMemoryDirty(flush_begin, flush_bytes, VideoCommon::CacheType::BufferCache)) {
++                memory->FlushRegion(flush_begin, flush_bytes, VideoCommon::CacheType::BufferCache);
++            }
++            VideoCommon::QueryDma::AfterBufferFlush(*memory, *rasterizer, source, read_bytes);
++        });
++        split.Drain(VideoCommon::DrainSite::MacroDmaRead);
++    };
++    if (reason == 5) {
++        ++stats.hits;
++        memory_manager.ReadBlockUnsafe(source, snap.data(), read_bytes);
++        if (DmaSnapshotMode() == 10) {
++            ++stats.checked;
++            drained_read(source, read_bytes);
++            thread_local std::vector<u32> exact;
++            exact.resize(words);
++            memory_manager.ReadBlockUnsafe(source, exact.data(), read_bytes);
++            if (exact != snap) {
++                if (stats.differences++ < 32) {
++                    LOG_WARNING(HW_GPU,
++                                "DMA snapshot check: macro {:#x} method {:#x} read of {} words at "
++                                "{:#x} (device {:#x}) differs from the drained read ({:#x} vs {:#x})",
++                                macro, method, words, source, *device, snap[0], exact[0]);
++                }
++                snap.swap(exact);
++            }
++        }
++    } else {
++        ++stats.misses;
++        ++stats.reasons[reason];
++        // The GPU data of the whole pages: a flush of only the bytes read leaves stale neighbours
++        // that a later skipped read would see.
++        const GPUVAddr flush_begin = source & ~GPUVAddr{0xfff};
++        const GPUVAddr flush_end = (source + read_bytes + 0xfff) & ~GPUVAddr{0xfff};
++        drained_read(flush_begin, static_cast<size_t>(flush_end - flush_begin));
++        if (fs.dma_snapshots.size() > 8192) {
++            fs.dma_snapshots.clear();
++        }
++        for (u64 page = first_page; page <= last_page; ++page) {
++            fs.dma_snapshots[page] = split.SentPosition();
++        }
++        memory_manager.ReadBlockUnsafe(source, snap.data(), read_bytes);
++    }
++    for (u32 i = 0; i < words; ++i) {
++        if (method == 0x158) {
++            fs.parameters.push_back(snap[i]);
++        } else if (ram + i < native_data_ram.size()) {
++            native_data_ram[ram + i] = snap[i];
++        }
++    }
++    if (((stats.hits + stats.misses) & 1023) == 0) {
++        const auto now = std::chrono::steady_clock::now();
++        if (now - stats.logged >= std::chrono::seconds{5}) {
++            stats.logged = now;
++            LOG_INFO(HW_GPU,
++                     "DMA snapshot: {} reads skipped the drain, {} drained ({} new page, {} "
++                     "compute, {} unranged, {} noted write, {} listed report); checked {}, "
++                     "{} differed; unranged by source: other {} engine {} raw3d {} puller {} "
++                     "upload-release {} huge {} overflow {} copy {}",
++                     stats.hits, stats.misses, stats.reasons[0], stats.reasons[1], stats.reasons[2],
++                     stats.reasons[3], stats.reasons[4], stats.checked, stats.differences,
++                     stats.unranged[0], stats.unranged[1], stats.unranged[2], stats.unranged[3],
++                     stats.unranged[4], stats.unranged[5], stats.unranged[6], stats.unranged[7]);
++        }
++    }
++    return true;
++}
++
+ void Maxwell3D::FrontVerify(VideoCommon::GpuSplit& split, FrontState& fs) {
+     split.Drain(VideoCommon::DrainSite::FrontVerify);
+     static u64 checks{};
+diff --git a/src/video_core/engines/maxwell_3d.h b/src/video_core/engines/maxwell_3d.h
+index aba49b547d..8b01e80316 100644
+--- a/src/video_core/engines/maxwell_3d.h
++++ b/src/video_core/engines/maxwell_3d.h
+@@ -3394,6 +3394,11 @@ private:
+     void FrontWrite(VideoCommon::GpuSplit& split, FrontState& state, u32 method, u32 argument,
+                     bool is_last_call, bool from_macro);
+     void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state);
++    /// EDEN_NX2_DMA_SNAPSHOT: notes the guest memory a 3D method the front just sent writes.
++    void FrontNoteMemoryWrite(VideoCommon::GpuSplit& split, FrontState& state, u32 method,
++                              u32 cb_offset, u32 count);
++    bool FrontDmaSnapshot(VideoCommon::GpuSplit& split, FrontState& state, u32 macro, u32 method,
++                          GPUVAddr source, u32 ram, u32 words);
+     void FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& state, u32 macro, u32 method,
+                       u32 count);
+     void FrontVerify(VideoCommon::GpuSplit& split, FrontState& state);
+diff --git a/src/video_core/engines/puller.cpp b/src/video_core/engines/puller.cpp
+index d6c3347016..88727d191c 100644
+--- a/src/video_core/engines/puller.cpp
++++ b/src/video_core/engines/puller.cpp
+@@ -5,6 +5,9 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
+ #include <atomic>
++#include <unordered_map>
++#include <chrono>
++#include <array>
+ #include <cstdlib>
+ 
+ #include "common/assert.h"
+@@ -39,6 +42,28 @@ template <typename Func>
+ void OnBack(const Func& func) {
+     if (auto& split = VideoCommon::GpuSplit::Get(); split.Active()) {
+         split.Defer(func);
++        // EDEN_NX2_DMA_SNAPSHOT: fence releases, syncpoints and the rest write memory the front
++        // can't range (queued semaphore and report writes land when their fence pops).
++        split.NoteUnrangedWriter(VideoCommon::GpuSplit::Unranged::PullerFence);
++    } else {
++        func();
++    }
++}
++
++// A semaphore release: the 16 bytes at each address (the payload, or a 16-byte report).
++template <typename Func>
++void OnBackWrites(const Func& func, Tegra::MemoryManager& memory, GPUVAddr first,
++                  GPUVAddr second = 0) {
++    if (auto& split = VideoCommon::GpuSplit::Get(); split.Active()) {
++        split.Defer(func);
++        for (const GPUVAddr address : {first, second}) {
++            if (address == 0) {
++                continue;
++            }
++            if (const auto device = memory.GpuToCpuAddress(address)) {
++                split.NoteMemoryWrite(*device, 16);
++            }
++        }
+     } else {
+         func();
+     }
+@@ -61,18 +86,121 @@ void ReleaseFencesOnBack(VideoCore::RasterizerInterface* rasterizer) {
+ // reaches the scheduler (buffer cache downloads), which belongs to the back thread even once it
+ // has drained: run it there, after everything sent so far, and wait for it. The wait is the drain
+ // the callers needed anyway, so this adds no round trip.
+-u32 ReadSemaphoreWord(DmaPusher& dma_pusher, GPUVAddr address) {
++u32 ReadSemaphoreWordDrained(DmaPusher& dma_pusher, GPUVAddr address) {
+     if (const auto device = dma_pusher.memory_manager.GpuToCpuAddress(address)) {
+-        OnBack([rasterizer = dma_pusher.rasterizer, device = *device] {
++        const auto flush = [rasterizer = dma_pusher.rasterizer, device = *device] {
+             if (rasterizer->MustFlushRegion(device, sizeof(u32), VideoCommon::CacheType::BufferCache)) {
+                 rasterizer->FlushRegion(device, sizeof(u32), VideoCommon::CacheType::BufferCache);
+             }
+-        });
++        };
++        if (auto& split = VideoCommon::GpuSplit::Get(); split.Active()) {
++            // EDEN_NX2_DMA_SNAPSHOT: the flush writes only these bytes (noted generously).
++            split.Defer(flush);
++            split.NoteMemoryWrite(*device & ~u64{63}, 64);
++        } else {
++            flush();
++        }
+     }
+     DrainBack();
+     return dma_pusher.memory_manager.Read<u32>(address);
+ }
+ 
++// EDEN_NX2_ACQUIRE_SNAPSHOT: 0 off (default), 9 on, 10 on and every skipped drain checked.
++int AcquireSnapshotMode() {
++    static const int mode = [] {
++        const char* value = std::getenv("EDEN_NX2_ACQUIRE_SNAPSHOT");
++        return value == nullptr ? 0 : std::atoi(value);
++    }();
++    return mode;
++}
++
++// `met`: whether a value satisfies the acquire. Only a remembered value that satisfies it skips
++// the drain: a release tied to a fence lands when the fence signals, with nothing sent (run 35b:
++// 47 reads of 0 where the drained read found 1), so an unmet value may just be early.
++template <typename Met>
++u32 ReadSemaphoreWord(DmaPusher& dma_pusher, GPUVAddr address, const Met& met) {
++    auto& split = VideoCommon::GpuSplit::Get();
++    const int mode = AcquireSnapshotMode();
++    const auto device = dma_pusher.memory_manager.GpuToCpuAddress(address);
++    if (mode < 9 || !split.Active() || !device || dma_pusher.rasterizer == nullptr) {
++        return ReadSemaphoreWordDrained(dma_pusher, address);
++    }
++    // The front thread only (the puller runs there for every channel).
++    struct Stats {
++        std::unordered_map<u64, u64> slots; // 16-byte slot -> split position after a drained read
++        u64 hits{}, misses{}, checked{}, differences{}, unmet{};
++        std::array<u64, 6> reasons{}; // new, compute, unranged, noted write, listed report, GPU-modified
++        std::array<u64, static_cast<size_t>(VideoCommon::GpuSplit::Unranged::Count)> unranged{};
++        std::chrono::steady_clock::time_point logged{std::chrono::steady_clock::now()};
++    };
++    static Stats stats;
++    const u64 slot = *device >> 4;
++    u32 reason = 6;
++    if (const auto it = stats.slots.find(slot); it == stats.slots.end()) {
++        reason = 0;
++    } else if (const u32 why = split.WrittenSinceReason(it->second, *device, sizeof(u32)); why != 0) {
++        reason = why;
++        if (why == 2) {
++            ++stats.unranged[static_cast<size_t>(split.LastUnrangedSource())];
++        }
++    } else if (dma_pusher.rasterizer->HasCachedReports(*device - 12, 16)) {
++        reason = 4; // a release still waiting for its fence or host query
++    } else if (dma_pusher.rasterizer->MustFlushRegion(*device, sizeof(u32),
++                                                       VideoCommon::CacheType::BufferCache)) {
++        // GPU work the tracker does not range (draws) left newer words in the buffer cache:
++        // run 35 read 0 where the drained read flushed 1, 51 times in 800,000.
++        reason = 5;
++    }
++    u32 value;
++    if (reason == 6 && !met(dma_pusher.memory_manager.Read<u32>(address))) {
++        ++stats.unmet;
++        value = ReadSemaphoreWordDrained(dma_pusher, address);
++        stats.slots[slot] = split.SentPosition();
++    } else if (reason == 6) {
++        ++stats.hits;
++        value = dma_pusher.memory_manager.Read<u32>(address);
++        if (mode == 10) {
++            ++stats.checked;
++            const u32 exact = ReadSemaphoreWordDrained(dma_pusher, address);
++            stats.slots[slot] = split.SentPosition();
++            if (!met(exact)) {
++                if (stats.differences++ < 32) {
++                    LOG_WARNING(HW_GPU,
++                                "Acquire snapshot check: semaphore {:#x} (device {:#x}) read {:#x}, "
++                                "drained {:#x}",
++                                address, *device, value, exact);
++                }
++            }
++            value = exact; // check mode always goes on with the drained value
++        }
++    } else {
++        ++stats.misses;
++        ++stats.reasons[reason];
++        value = ReadSemaphoreWordDrained(dma_pusher, address);
++        if (stats.slots.size() > 65536) {
++            stats.slots.clear();
++        }
++        stats.slots[slot] = split.SentPosition();
++    }
++    if (((stats.hits + stats.misses + stats.unmet) & 255) == 0) {
++        const auto now = std::chrono::steady_clock::now();
++        if (now - stats.logged >= std::chrono::seconds{5}) {
++            stats.logged = now;
++            LOG_INFO(HW_GPU,
++                     "Acquire snapshot: {} reads skipped the drain, {} unmet drained, {} drained ({} new, {} compute, "
++                     "{} unranged, {} noted write, {} listed report, {} GPU-modified); checked {}, "
++                     "{} differed; "
++                     "unranged by source: other {} engine {} raw3d {} puller {} upload-release {} "
++                     "huge {} overflow {} copy {}",
++                     stats.hits, stats.unmet, stats.misses, stats.reasons[0], stats.reasons[1], stats.reasons[2],
++                     stats.reasons[3], stats.reasons[4], stats.reasons[5], stats.checked,
++                     stats.differences, stats.unranged[0], stats.unranged[1], stats.unranged[2], stats.unranged[3],
++                     stats.unranged[4], stats.unranged[5], stats.unranged[6], stats.unranged[7]);
++        }
++    }
++    return value;
++}
++
+ } // Anonymous namespace
+ 
+ bool Puller::PendingAcquire::Matches(u32 current) const {
+@@ -94,7 +222,8 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
+     }
+     // The release may still be queued for the split GPU thread's back half: ReadSemaphoreWord
+     // waits for it (and flushes the caches there).
+-    const u32 current = ReadSemaphoreWord(dma_pusher, pending_acquire->address);
++    const u32 current = ReadSemaphoreWord(dma_pusher, pending_acquire->address,
++                              [this](u32 v) { return pending_acquire->Matches(v); });
+     if (Nx2SemaphoreWaiters::Get().Latched(this)) {
+         if (static std::atomic<u32> rescued{};
+             !pending_acquire->Matches(current) && rescued.fetch_add(1) < 64) {
+@@ -119,7 +248,8 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
+         pending_acquire->last_fences = now;
+         ReleaseFencesOnBack(dma_pusher.rasterizer);
+         if (Nx2SemaphoreWaiters::Get().Latched(this) ||
+-            pending_acquire->Matches(ReadSemaphoreWord(dma_pusher, pending_acquire->address))) {
++            pending_acquire->Matches(ReadSemaphoreWord(dma_pusher, pending_acquire->address,
++                              [this](u32 v) { return pending_acquire->Matches(v); }))) {
+             return true;
+         }
+     }
+@@ -256,12 +386,12 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
+         if (mirror != 0) {
+             LOG_DEBUG(HW_GPU, "Switch 2 semaphore {:#x}={:#x} mirrored to {:#x}", sequence_address, payload, mirror);
+         }
+-        OnBack([rasterizer = dma_pusher.rasterizer, sequence_address, mirror, properties, payload] {
++        OnBackWrites([rasterizer = dma_pusher.rasterizer, sequence_address, mirror, properties, payload] {
+             rasterizer->Query(sequence_address, VideoCommon::QueryType::Payload, properties, payload, 0);
+             if (mirror != 0) {
+                 rasterizer->Query(mirror, VideoCommon::QueryType::Payload, properties, payload, 0);
+             }
+-        });
++        }, dma_pusher.memory_manager, sequence_address, mirror);
+     } else if (g_nx2_ampere) {
+         // Switch 2 waits on semaphores the CPU (or another channel) releases, e.g. once it has
+         // written the commands this channel runs next: suspend the channel until the value is
+@@ -280,7 +410,8 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
+             return;
+         }
+         VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::AcquireChecks, 1);
+-        if (acquire.Matches(ReadSemaphoreWord(dma_pusher, acquire.address))) {
++        if (acquire.Matches(ReadSemaphoreWord(dma_pusher, acquire.address,
++                              [&acquire](u32 v) { return acquire.Matches(v); }))) {
+             return;
+         }
+         // Registered before the fences run, so a release among them that meets the value counts
+@@ -291,7 +422,8 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
+         }
+         // ReadSemaphoreWord's drain also waits for the fences, so Latched is read after them.
+         OnBack([rasterizer = dma_pusher.rasterizer] { rasterizer->ReleaseFences(); });
+-        const u32 word = ReadSemaphoreWord(dma_pusher, acquire.address);
++        const u32 word = ReadSemaphoreWord(dma_pusher, acquire.address,
++                              [&acquire](u32 v) { return acquire.Matches(v); });
+         if (!waiters.Latched(this) && !acquire.Matches(word)) {
+             pending_acquire = acquire;
+             dma_pusher.suspensions.fetch_add(1, std::memory_order_release);
+@@ -334,10 +466,10 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
+ void Puller::ProcessSemaphoreRelease(DmaPusher& dma_pusher) {
+     const GPUVAddr sequence_address{regs.semaphore_address.SemaphoreAddress()};
+     const u32 payload = regs.semaphore_release;
+-    OnBack([rasterizer = dma_pusher.rasterizer, sequence_address, payload] {
++    OnBackWrites([rasterizer = dma_pusher.rasterizer, sequence_address, payload] {
+         rasterizer->Query(sequence_address, VideoCommon::QueryType::Payload,
+                           VideoCommon::QueryPropertiesFlags::IsAFence, payload, 0);
+-    });
++    }, dma_pusher.memory_manager, sequence_address);
+ }
+ 
+ void Puller::ProcessSemaphoreAcquire(DmaPusher& dma_pusher) {
+@@ -363,10 +495,10 @@ void Puller::ProcessSemaphoreExecute(DmaPusher& dma_pusher, u32 argument) {
+     const u32 payload = regs.reg_array[0x19];
+     const u32 operation = argument & 7;
+     if (operation == 1) { // RELEASE
+-        OnBack([rasterizer = dma_pusher.rasterizer, address, payload] {
++        OnBackWrites([rasterizer = dma_pusher.rasterizer, address, payload] {
+             rasterizer->Query(address, VideoCommon::QueryType::Payload,
+                               VideoCommon::QueryPropertiesFlags::IsAFence, payload, 0);
+-        });
++        }, dma_pusher.memory_manager, address);
+         return;
+     }
+     // Acquires: check once after flushing pending fences; never block the GPU thread on them.
+diff --git a/src/video_core/gpu_split.h b/src/video_core/gpu_split.h
+index b67f742d3e..d9597174ae 100644
+--- a/src/video_core/gpu_split.h
++++ b/src/video_core/gpu_split.h
+@@ -10,6 +10,7 @@
+ #include <memory>
+ #include <thread>
+ #include <type_traits>
++#include <unordered_map>
+ 
+ #include "common/common_types.h"
+ #include "common/hang_site.h"
+@@ -176,11 +177,99 @@ public:
+     /// Compute or copy work was just sent: what can write GPU-written command lists.
+     void NoteWriter() {
+         last_writer_position = write_position;
++        last_snapshot_writer_position = write_position;
++    }
++    /// EDEN_NX2_DMA_SNAPSHOT: a copy whose destination the front noted (NoteMemoryWrite): a
++    /// writer for GPU-written command lists, not for macro DMA read snapshots.
++    void NoteListWriter() {
++        last_writer_position = write_position;
+     }
+     /// Waits until the back executed the compute and copy work sent so far (not what came after).
+     /// Returns whether any of it was still queued.
+     bool WaitForWriters();
+ 
++    // Macro DMA read snapshots (EDEN_NX2_DMA_SNAPSHOT, Maxwell3D::FrontDmaRead; after Frizti
++    // 8ac3666f7b, EvilOOT's dma-snapshot fix). Front only. The front notes, right after sending an
++    // entry, what guest memory it may write: a device range (NoteMemoryWrite), or anything
++    // (NoteUnrangedWriter); compute and copies are NoteWriter. Positions are write_position after
++    // the entry, so work sent after a position `since` noted positions above it.
++    enum class Unranged : u32 {
++        Other,
++        Engine,        ///< KeplerMemory or Fermi2D methods
++        Raw3D,         ///< 3D methods sent without the front's macros
++        PullerFence,   ///< Puller work that releases fences or syncs (semaphore writes land later)
++        UploadRelease, ///< An inline upload that releases a semaphore
++        Huge,          ///< A range over 1 MiB, or unmapped
++        Overflow,      ///< The tracker's maps were cleared
++        Copy,          ///< A GPU copy the front could not range
++        Count,
++    };
++    void NoteUnrangedWriter(Unranged source = Unranged::Other) {
++        last_unranged_position = write_position;
++        last_unranged_source = source;
++    }
++    void NoteMemoryWrite(u64 begin, u64 size) {
++        if (size == 0) {
++            return;
++        }
++        if (size > (u64{1} << 20) || begin + size < begin) {
++            NoteUnrangedWriter(Unranged::Huge);
++            return;
++        }
++        const u64 last = begin + size - 1;
++        if (size <= 256) {
++            for (u64 slot = begin >> 4; slot <= (last >> 4); ++slot) {
++                if (slot == last_slot_key && last_slot_value != nullptr) {
++                    *last_slot_value = write_position;
++                    continue;
++                }
++                u64& value = written_slots[slot];
++                value = write_position;
++                last_slot_key = slot;
++                last_slot_value = &value;
++            }
++        } else {
++            for (u64 page = begin >> 12; page <= (last >> 12); ++page) {
++                written_pages[page] = write_position;
++            }
++        }
++        if (written_slots.size() + written_pages.size() > (size_t{1} << 18)) [[unlikely]] {
++            written_slots.clear();
++            written_pages.clear();
++            last_slot_key = ~u64{0};
++            last_slot_value = nullptr;
++            NoteUnrangedWriter(Unranged::Overflow);
++        }
++    }
++    /// The ring position of everything sent so far.
++    [[nodiscard]] u64 SentPosition() const {
++        return write_position;
++    }
++    /// Why MayBeWrittenSince is true: 0 no, 1 compute/copy, 2 unranged, 3 a noted range.
++    [[nodiscard]] u32 WrittenSinceReason(u64 since, u64 begin, u64 size) const {
++        if (last_snapshot_writer_position > since) {
++            return 1;
++        }
++        if (last_unranged_position > since) {
++            return 2;
++        }
++        const u64 last = begin + size - 1;
++        for (u64 slot = begin >> 4; slot <= (last >> 4); ++slot) {
++            if (const auto it = written_slots.find(slot); it != written_slots.end() && it->second > since) {
++                return 3;
++            }
++        }
++        for (u64 page = begin >> 12; page <= (last >> 12); ++page) {
++            if (const auto it = written_pages.find(page); it != written_pages.end() && it->second > since) {
++                return 3;
++            }
++        }
++        return 0;
++    }
++    [[nodiscard]] Unranged LastUnrangedSource() const {
++        return last_unranged_source;
++    }
++
+ private:
+     enum class Kind : u64 {
+         Wrap,   ///< The rest of the ring is unused: continue at its start
+@@ -247,6 +336,15 @@ private:
+     // Front side.
+     u64 write_position{};
+     u64 last_writer_position{};
++    /// EDEN_NX2_DMA_SNAPSHOT: see NoteMemoryWrite. 16-byte slots for writes up to 256 bytes,
++    /// 4 KiB pages for larger ones; the value is the position after the writing entry.
++    u64 last_unranged_position{};
++    u64 last_snapshot_writer_position{}; ///< NoteWriter only (compute; copies not ranged)
++    Unranged last_unranged_source{};
++    std::unordered_map<u64, u64> written_slots;
++    std::unordered_map<u64, u64> written_pages;
++    u64 last_slot_key{~u64{0}};
++    u64* last_slot_value{};
+     u64 published_local{};
+     u64 consumed_cache{};
+     /// Words between publishes: small right after a drain, while the back has nothing to do.
+diff --git a/src/video_core/query_cache/query_cache_base.h b/src/video_core/query_cache/query_cache_base.h
+index 5dd52e9d64..dd7991b187 100644
+--- a/src/video_core/query_cache/query_cache_base.h
++++ b/src/video_core/query_cache/query_cache_base.h
+@@ -90,6 +90,14 @@ public:
+         return mask;
+     }
+ 
++    /// Whether a report in the region is still listed (pending host results, or written and not
++    /// unregistered yet). Only the cache mutex: callable from the split front.
++    [[nodiscard]] bool HasCachedReports(VAddr addr, size_t size) {
++        bool result = false;
++        IterateCache<false>(addr, size, [&result](QueryLocation) { result = true; });
++        return result;
++    }
++
+     /// Return true when a CPU region is modified from the GPU
+     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size) {
+         bool result = false;
+diff --git a/src/video_core/rasterizer_interface.h b/src/video_core/rasterizer_interface.h
+index 732517d95e..c50071de8c 100644
+--- a/src/video_core/rasterizer_interface.h
++++ b/src/video_core/rasterizer_interface.h
+@@ -124,6 +124,14 @@ public:
+     virtual RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) = 0;
+ 
+     /// Whether reports in the range wait for host query results not yet in guest memory.
++    /// Whether the query cache still lists a report in the range (pending host results, or
++    /// written and not unregistered yet). Only the query cache mutex: callable from the split
++    /// front (EDEN_NX2_DMA_SNAPSHOT). Conservative (true) where not implemented.
++    [[nodiscard]] virtual bool HasCachedReports([[maybe_unused]] DAddr addr,
++                                                [[maybe_unused]] u64 size) {
++        return true;
++    }
++
+     [[nodiscard]] virtual bool HasPendingQueries([[maybe_unused]] DAddr addr,
+                                                  [[maybe_unused]] u64 size) {
+         return false;
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 7bce5d19ce..597b51a3ba 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1756,6 +1756,10 @@ bool RasterizerVulkan::HasPendingQueries(DAddr addr, u64 size) {
+     return query_cache.IsRegionGpuModified(addr, size);
+ }
+ 
++bool RasterizerVulkan::HasCachedReports(DAddr addr, u64 size) {
++    return query_cache.HasCachedReports(addr, size);
++}
++
+ void RasterizerVulkan::WaitForQueries() {
+     fence_manager.SignalAndWait();
+ }
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index f48d144f22..9c63b75a4c 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -105,6 +105,7 @@ public:
+                          VideoCommon::CacheType which = VideoCommon::CacheType::All) override;
+     VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) override;
+     bool HasPendingQueries(DAddr addr, u64 size) override;
++    bool HasCachedReports(DAddr addr, u64 size) override;
+     void WaitForQueries() override;
+     void FlushQueryResults(DAddr addr, u64 size) override;
+     void InvalidateRegion(DAddr addr, u64 size,

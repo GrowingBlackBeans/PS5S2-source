@@ -1,0 +1,43 @@
+diff --git a/src/core/hle/service/nx2_gsv.h b/src/core/hle/service/nx2_gsv.h
+index 313d2c101f..6d617bb650 100644
+--- a/src/core/hle/service/nx2_gsv.h
++++ b/src/core/hle/service/nx2_gsv.h
+@@ -1920,6 +1920,38 @@ private:
+                 !system.Host1x().GetSyncpointManager().IsReadyGuest(fence_id, w[24])) {
+                 ++m_stats.ran_ahead;
+             }
++            // EDEN benchmark: the game's frames per 5 s window (mean, 1% low, worst, fence).
++            static std::vector<long long> window_frames;
++            static long long window_fence_us = 0;
++            static auto window_start = entered;
++            window_fence_us += to_us(waited - entered);
++            if (m_stats.last_present != std::chrono::steady_clock::time_point{}) {
++                window_frames.push_back(to_us(entered - m_stats.last_present));
++            }
++            if (entered - window_start >= std::chrono::seconds{5}) {
++                if (!window_frames.empty()) {
++                    std::vector<long long> sorted = window_frames;
++                    std::sort(sorted.begin(), sorted.end());
++                    long long sum = 0;
++                    for (const long long frame : sorted) {
++                        sum += frame;
++                    }
++                    const size_t n = sorted.size();
++                    const long long p99 = sorted[(n * 99) / 100 < n ? (n * 99) / 100 : n - 1];
++                    const double seconds = static_cast<double>(to_us(entered - window_start)) / 1e6;
++                    LOG_INFO(Service,
++                             "nx2:vi2 5 s: {} frames, {:.1f} fps, mean {:.1f} ms, 1% low {:.1f} ms, "
++                             "worst {:.1f} ms, fence {:.1f} ms",
++                             n, static_cast<double>(n) / seconds,
++                             static_cast<double>(sum) / static_cast<double>(n) / 1000.0,
++                             static_cast<double>(p99) / 1000.0,
++                             static_cast<double>(sorted.back()) / 1000.0,
++                             static_cast<double>(window_fence_us) / static_cast<double>(n) / 1000.0);
++                }
++                window_frames.clear();
++                window_fence_us = 0;
++                window_start = entered;
++            }
+             if (m_stats.last_present != std::chrono::steady_clock::time_point{}) {
+                 const long long frame = to_us(entered - m_stats.last_present);
+                 m_stats.frame_us += frame;

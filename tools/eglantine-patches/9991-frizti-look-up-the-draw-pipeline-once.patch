@@ -1,0 +1,64 @@
+From 23f40d5d81d3bcc238c3e93c5e655d05033fe4cf Mon Sep 17 00:00:00 2001
+From: Frizti <FriztiMouche@gmail.com>
+Date: Fri, 6 Nov 2026 05:25:11 +0100
+Subject: [PATCH] vulkan: look the draw's pipeline up once
+
+UpdateDynamicStates looked the current graphics pipeline up again for each draw
+(~2.5% of the split's back thread in Ocarina); PrepareDraw now passes the one it
+found. sample_report.py: --no-inlines attributes samples to real functions, as
+MSVC's inline records can name the wrong callers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/video_core/renderer_vulkan/vk_rasterizer.cpp |  9 ++++++---
+ src/video_core/renderer_vulkan/vk_rasterizer.h   |  2 +-
+ tools/nx2/sample_report.py                       | 14 ++++++++++----
+ 3 files changed, 17 insertions(+), 8 deletions(-)
+
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 573e5e7a56..d605ea2ac5 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -535,7 +535,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
+ 
+     {
+         Profile::Scope scope{Profile::Zone::DynamicState};
+-        UpdateDynamicStates();
++        UpdateDynamicStates(pipeline);
+     }
+ 
+     query_cache.NotifySegment(true);
+@@ -2453,7 +2453,7 @@ bool AccelerateDMA::BufferToImage(const Tegra::DMA::ImageCopy& copy_info,
+     return DmaBufferImageCopy<true>(copy_info, buffer_operand, image_operand);
+ }
+ 
+-void RasterizerVulkan::UpdateDynamicStates() {
++void RasterizerVulkan::UpdateDynamicStates(GraphicsPipeline* draw_pipeline) {
+     auto& regs = maxwell3d->regs;
+     auto& flags = maxwell3d->dirty.flags;
+     const auto topology = maxwell3d->draw_manager.draw_state.topology;
+@@ -2531,7 +2531,10 @@ void RasterizerVulkan::UpdateDynamicStates() {
+     }
+ 
+     if (device.IsExtVertexInputDynamicStateSupported()) {
+-        if (auto* gp = pipeline_cache.CurrentGraphicsPipeline(); gp && gp->HasDynamicVertexInput()) {
++        // A draw passes the pipeline it looked up: a second lookup was ~2.5% of the back thread.
++        GraphicsPipeline* const gp =
++            draw_pipeline != nullptr ? draw_pipeline : pipeline_cache.CurrentGraphicsPipeline();
++        if (gp && gp->HasDynamicVertexInput()) {
+             UpdateVertexInput(regs);
+         }
+     }
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 6eff1dd06a..4dda9851ee 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -201,7 +201,7 @@ class RasterizerVulkan final : public VideoCore::RasterizerInterface,
+     /// the GPU makes them now (BufferCache::Nx2CopyListPages).
+     void SubmitNx2ListCopies();
+ 
+-    void UpdateDynamicStates();
++    void UpdateDynamicStates(GraphicsPipeline* draw_pipeline = nullptr);
+ 
+     void HandleTransformFeedback();
+ 

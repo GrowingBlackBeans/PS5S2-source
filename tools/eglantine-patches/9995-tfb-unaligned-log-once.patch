@@ -1,0 +1,51 @@
+diff --git a/src/video_core/transform_feedback.cpp b/src/video_core/transform_feedback.cpp
+index 53d29c08e2..1fbf06948e 100644
+--- a/src/video_core/transform_feedback.cpp
++++ b/src/video_core/transform_feedback.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
++#include <type_traits>
+ #include <vector>
+ 
+ #include "common/alignment.h"
+@@ -70,7 +72,18 @@ std::pair<std::array<Shader::TransformFeedbackVarying, 256>, u32> MakeTransformF
+     for (size_t buffer = 0; buffer < state.layouts.size(); ++buffer) {
+         const auto& locations = state.varyings[buffer];
+         const auto& layout = state.layouts[buffer];
+-        const u32 varying_count = layout.varying_count;
++        // The count comes from a guest register; each buffer holds at most 128 varyings (32
++        // StreamOutLayouts of 4). A larger one looped for over 30 s on the back thread, reading
++        // past the array, then crashed (Ocarina of Time, loading Kokiri: run 38).
++        constexpr u32 max_varyings = static_cast<u32>(std::tuple_size_v<std::remove_cvref_t<decltype(locations)>> * 4);
++        const u32 varying_count = (std::min)(layout.varying_count, max_varyings);
++        if (layout.varying_count > max_varyings) {
++            static std::atomic<bool> reported{};
++            if (!reported.exchange(true, std::memory_order_relaxed)) {
++                LOG_WARNING(Render, "Transform feedback buffer {} asks for {} varyings, using {} (logged once)",
++                            buffer, layout.varying_count, max_varyings);
++            }
++        }
+         u32 highest = 0;
+         for (u32 offset = 0; offset < varying_count; ++offset) {
+             const auto get_attribute = [&locations](u32 index) -> u32 {
+@@ -98,7 +111,16 @@ std::pair<std::array<Shader::TransformFeedbackVarying, 256>, u32> MakeTransformF
+             const u32 base_offset = offset;
+             const auto attribute{get_attribute(offset)};
+             if (std::ranges::find(VECTORS, Common::AlignDown(attribute, 4)) != VECTORS.end()) {
+-                UNIMPLEMENTED_IF_MSG(attribute % 4 != 0, "Unaligned TFB {}", attribute);
++                // Once per attribute: a pipeline with unaligned varyings logged this ~670 times a
++                // second at Critical level (each line flushed to storage) when Ocarina of Time
++                // first showed a rupee pickup, and the stalled GPU thread froze the game.
++                if (attribute % 4 != 0) {
++                    static std::array<std::atomic<bool>, 256> reported{};
++                    if (attribute < reported.size() &&
++                        !reported[attribute].exchange(true, std::memory_order_relaxed)) {
++                        LOG_WARNING(Render, "Unaligned TFB {} (logged once)", attribute);
++                    }
++                }
+ 
+                 const auto base_index = attribute / 4;
+                 while (offset + 1 < varying_count && base_index == get_attribute(offset + 1) / 4) {

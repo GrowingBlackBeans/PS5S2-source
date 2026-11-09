@@ -557,6 +557,39 @@ static void QueueOffThreadReport(bool report, bool trim) {
 // The largest free block of direct memory is what the next graphics allocation needs. Looked at
 // again every 100 ms; called on the GPU thread by the texture collector (KeepDirtyTextures).
 static std::atomic<unsigned long long> largest_free_block{0};
+// The pool, the guest's memory and the heap in stderr.log every 20 s, to see what holds it
+// (RefreshFreeMemory asks for it; written on the MemorySummary thread).
+static void WriteMemorySummary(std::size_t largest, bool short_memory) {
+    std::size_t guest_span = 0, guest_held = 0;
+    ::Common::GuestMemoryUsage(&guest_span, &guest_held);
+    const auto kernel_memory = guest_kernel_memory.load(std::memory_order_relaxed);
+    std::fprintf(stderr, "EDEN_MEMORY pool largest free block %zu MiB, short=%d; the guest's memory holds %zu MiB"
+                 " (the kernel maps %llu MiB)\n",
+                 largest >> 20, int(short_memory), guest_held >> 20,
+                 kernel_memory ? kernel_memory() >> 20 : 0ULL);
+    ReportHeap("every 20 s");
+    ReportLedger();
+    // EDEN_NX2_POOL_WALK=1 (off unless set): the pool by block size every 20 s (EDEN_REFUSED_POOL,
+    // the walk a refusal makes). available_mib is the largest block, the ledger the sum: only
+    // this says how much of what is free comes in 2 MiB blocks. Up to 4096 kernel calls, on the
+    // GPU thread: not for timing runs. It prints the ledger again, and run-report.py counts
+    // each one as a refusal report. Then the writes that had to wait for a block: nothing calls
+    // eden_guest_memory_waits today, and the lines WaitForBlock writes go to the kernel log.
+    static const bool pool_walk = [] {
+        const char* const value = std::getenv("EDEN_NX2_POOL_WALK");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (pool_walk) {
+        ReportPool();
+        if (eden_guest_memory_waits) {
+            unsigned long long won = 0, lost = 0, refused = 0;
+            eden_guest_memory_waits(&won, &lost, &refused);
+            std::fprintf(stderr, "EDEN_GUEST_WAITS got a block %llu, waited 2 s for nothing %llu, writes refused %llu\n",
+                         won, lost, refused);
+        }
+    }
+}
+
 static void RefreshFreeMemory() {
     static std::atomic<long long> checked_ns{0};
     const long long now = NowNs();
@@ -581,37 +614,32 @@ static void RefreshFreeMemory() {
     largest_free_block.store(known ? (view.free != 0 ? view.free : 1) : 0, std::memory_order_relaxed);
     graphics_memory_short.store(view.short_memory, std::memory_order_relaxed);
     // The pool, the guest's memory and the heap in stderr.log every 20 s, to see what holds it.
+    // Written on a thread of its own (MemorySummary), not here: this runs on the GPU thread, inside
+    // the buffer cache's TickFrame with the rasterizer's lock held, and on firmware 13.60 the
+    // summary's calls into the system libraries (getenv, the driver's memory query) have been seen
+    // to block for good (thread dumps of 7 November 2026). Blocked here, the GPU thread held the
+    // lock every guest write waits for and the game froze; blocked on its own thread, the summary
+    // only stops being written. The values are this check's, as before.
     static std::atomic<long long> summary_ns{0};
+    static std::atomic<std::size_t> summary_largest{0};
+    static std::atomic<bool> summary_short{false}, summary_due{false};
+    static std::once_flag summary_started;
     if (now - summary_ns.load(std::memory_order_relaxed) >= 20'000'000'000) {
         summary_ns.store(now, std::memory_order_relaxed);
-        std::size_t guest_span = 0, guest_held = 0;
-        ::Common::GuestMemoryUsage(&guest_span, &guest_held);
-        const auto kernel_memory = guest_kernel_memory.load(std::memory_order_relaxed);
-        std::fprintf(stderr, "EDEN_MEMORY pool largest free block %zu MiB, short=%d; the guest's memory holds %zu MiB"
-                     " (the kernel maps %llu MiB)\n",
-                     largest >> 20, int(view.short_memory), guest_held >> 20,
-                     kernel_memory ? kernel_memory() >> 20 : 0ULL);
-        ReportHeap("every 20 s");
-        ReportLedger();
-        // EDEN_NX2_POOL_WALK=1 (off unless set): the pool by block size every 20 s (EDEN_REFUSED_POOL,
-        // the walk a refusal makes). available_mib is the largest block, the ledger the sum: only
-        // this says how much of what is free comes in 2 MiB blocks. Up to 4096 kernel calls, on the
-        // GPU thread: not for timing runs. It prints the ledger again, and run-report.py counts
-        // each one as a refusal report. Then the writes that had to wait for a block: nothing calls
-        // eden_guest_memory_waits today, and the lines WaitForBlock writes go to the kernel log.
-        static const bool pool_walk = [] {
-            const char* const value = std::getenv("EDEN_NX2_POOL_WALK");
-            return value != nullptr && value[0] == '1';
-        }();
-        if (pool_walk) {
-            ReportPool();
-            if (eden_guest_memory_waits) {
-                unsigned long long won = 0, lost = 0, refused = 0;
-                eden_guest_memory_waits(&won, &lost, &refused);
-                std::fprintf(stderr, "EDEN_GUEST_WAITS got a block %llu, waited 2 s for nothing %llu, writes refused %llu\n",
-                             won, lost, refused);
-            }
-        }
+        summary_largest.store(largest, std::memory_order_relaxed);
+        summary_short.store(view.short_memory, std::memory_order_relaxed);
+        summary_due.store(true, std::memory_order_release);
+        std::call_once(summary_started, [] {
+            std::thread([] {
+                Eden::Crash::NameThread("MemorySummary");
+                for (;;) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                    if (!summary_due.exchange(false, std::memory_order_acq_rel)) continue;
+                    WriteMemorySummary(summary_largest.load(std::memory_order_relaxed),
+                                       summary_short.load(std::memory_order_relaxed));
+                }
+            }).detach();
+        });
     }
     // The last burst of a session falls between two reports of the guest's memory (every 30 s):
     // who wrote it, while the pool's largest block is nearly gone (every 5 s at most).
