@@ -1,0 +1,105 @@
+From: Frizti (Fritchii f52631cf66, from CheezerWheezer/Lichii 132cc46c9e)
+Subject: [PATCH] host_shaders: bounds-check every ASTC decode and unswizzle image store (AMD corruption and device loss)
+
+---
+diff --git a/src/video_core/host_shaders/astc_decoder.comp b/src/video_core/host_shaders/astc_decoder.comp
+index 01bec11f17..6e7dd2d935 100644
+--- a/src/video_core/host_shaders/astc_decoder.comp
++++ b/src/video_core/host_shaders/astc_decoder.comp
+@@ -1095,10 +1095,22 @@ int FindLayout(uint mode) {
+ }
+ 
+ 
++// The image's size: a block at the right or bottom edge of an image whose size isn't a multiple
++// of the block size reaches past it. Storing those texels anyway is undefined; on AMD they landed
++// in other images' memory (black blocks and a crosshatch in Ocarina of Time on an RX 6750 XT, and
++// at last a GPU fault on an invalid write), where NVIDIA dropped them.
++ivec3 image_extent;
++
++void StoreTexel(ivec3 texel, vec4 value) {
++    if (all(lessThan(texel.xy, image_extent.xy))) {
++        imageStore(dest_image, texel, value);
++    }
++}
++
+ void FillError(ivec3 coord) {
+     for (uint j = 0; j < block_dims.y; j++) {
+         for (uint i = 0; i < block_dims.x; i++) {
+-            imageStore(dest_image, coord + ivec3(i, j, 0), vec4(0.0, 0.0, 0.0, 0.0));
++            StoreTexel(coord + ivec3(i, j, 0), vec4(0.0, 0.0, 0.0, 0.0));
+         }
+     }
+ }
+@@ -1115,7 +1127,7 @@ void FillVoidExtentLDR(ivec3 coord) {
+     const float b = float(b_u) / 65535.0f;
+     for (uint j = 0; j < block_dims.y; j++) {
+         for (uint i = 0; i < block_dims.x; i++) {
+-            imageStore(dest_image, coord + ivec3(i, j, 0), vec4(r, g, b, a));
++            StoreTexel(coord + ivec3(i, j, 0), vec4(r, g, b, a));
+         }
+     }
+ }
+@@ -1389,7 +1401,7 @@ void DecompressBlock(ivec3 coord) {
+                 p = Cf / 65535.0f;
+             }
+ 
+-            imageStore(dest_image, coord + ivec3(i, j, 0), clamp(p, 0.0f, 1.0f).gbar);
++            StoreTexel(coord + ivec3(i, j, 0), clamp(p, 0.0f, 1.0f).gbar);
+         }
+     }
+ }
+@@ -1421,7 +1433,8 @@ void main() {
+     offset += swizzle;
+ 
+     const ivec3 coord = ivec3(gl_GlobalInvocationID * uvec3(block_dims, 1));
+-    if (any(greaterThanEqual(coord, imageSize(dest_image)))) {
++    image_extent = imageSize(dest_image);
++    if (any(greaterThanEqual(coord, image_extent))) {
+         return;
+     }
+     local_buff = astc_data[offset / 16];
+diff --git a/src/video_core/host_shaders/block_linear_unswizzle_2d.comp b/src/video_core/host_shaders/block_linear_unswizzle_2d.comp
+index bbe73acd1a..5f2d11d18e 100644
+--- a/src/video_core/host_shaders/block_linear_unswizzle_2d.comp
++++ b/src/video_core/host_shaders/block_linear_unswizzle_2d.comp
+@@ -127,5 +127,10 @@ void main() {
+ 
+     const uvec4 texel = ReadTexel(offset);
+     const ivec3 coord = ivec3(gl_GlobalInvocationID) + destination;
++    // Workgroups round the dispatch up past the image; on AMD a store outside it lands in other
++    // memory (see astc_decoder.comp).
++    if (any(greaterThanEqual(coord, imageSize(output_image)))) {
++        return;
++    }
+     imageStore(output_image, coord, texel);
+ }
+diff --git a/src/video_core/host_shaders/block_linear_unswizzle_3d.comp b/src/video_core/host_shaders/block_linear_unswizzle_3d.comp
+index 8dfaf0cd1a..9df13369c2 100644
+--- a/src/video_core/host_shaders/block_linear_unswizzle_3d.comp
++++ b/src/video_core/host_shaders/block_linear_unswizzle_3d.comp
+@@ -130,5 +130,10 @@ void main() {
+ 
+     const uvec4 texel = ReadTexel(offset);
+     const ivec3 coord = ivec3(gl_GlobalInvocationID) + destination;
++    // Workgroups round the dispatch up past the image; on AMD a store outside it lands in other
++    // memory (see astc_decoder.comp).
++    if (any(greaterThanEqual(coord, imageSize(output_image)))) {
++        return;
++    }
+     imageStore(output_image, coord, texel);
+ }
+diff --git a/src/video_core/host_shaders/pitch_unswizzle.comp b/src/video_core/host_shaders/pitch_unswizzle.comp
+index 7d23f594c7..49196f21ee 100644
+--- a/src/video_core/host_shaders/pitch_unswizzle.comp
++++ b/src/video_core/host_shaders/pitch_unswizzle.comp
+@@ -81,5 +81,10 @@ void main() {
+ 
+     const uvec4 texel = ReadTexel(offset);
+     const ivec2 coord = ivec2(gl_GlobalInvocationID.xy) + destination;
++    // Workgroups round the dispatch up past the image; on AMD a store outside it lands in other
++    // memory (see astc_decoder.comp).
++    if (any(greaterThanEqual(coord, imageSize(output_image)))) {
++        return;
++    }
+     imageStore(output_image, coord, texel);
+ }

@@ -1,0 +1,41 @@
+From: GrowingBlackBeans <gbb@local>
+Subject: [PATCH] EDEN_IMAGE_DELETE: log each texture of 32 MiB or more that DeleteImage removes, with its caller
+
+---
+diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
+index 1668c90f0f..66496c8500 100644
+--- a/src/video_core/texture_cache/texture_cache.h
++++ b/src/video_core/texture_cache/texture_cache.h
+@@ -42,6 +42,8 @@
+ #include "video_core/nx2_profile.h"
+ #include "video_core/textures/decoders.h"
+ 
++extern "C" const char __eden_text_start[]; // the app's code start (tools/unwind.ld)
++
+ namespace VideoCommon {
+ 
+ /// EDEN_NATIVE_DRAW_DIAGNOSTICS is read once: getenv scans the whole environment block on Windows.
+@@ -5177,6 +5179,23 @@ template <class P>
+ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
+     ImageBase& image = slot_images[image_id];
+     ++images_deleted;
++    // GrowingBlackBeans: which code deletes the large images (a 6144x6144 Ocarina texture was
++    // made again every 20-25 s while walking, each time a 1.4 s decode and a frame as long).
++    // The caller is an offset into the eboot's code: llvm-symbolizer with the build's
++    // llvm-pie.elf, at .text's address plus the offset.
++    if (const u64 image_bytes = ImageMemoryBytes(slot_images[image_id]); image_bytes >= (u64{32} << 20)) {
++        const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
++        const auto text = reinterpret_cast<uintptr_t>(__eden_text_start);
++        std::fprintf(stderr,
++                     "EDEN_IMAGE_DELETE %llu MiB %ux%u, %d layers, %d levels, format %u, at 0x%llx, "
++                     "frame %llu, caller +0x%llx\n",
++                     static_cast<unsigned long long>(image_bytes >> 20), image.info.size.width,
++                     image.info.size.height, image.info.resources.layers,
++                     image.info.resources.levels, static_cast<u32>(image.info.format),
++                     static_cast<unsigned long long>(image.gpu_addr),
++                     static_cast<unsigned long long>(frame_tick),
++                     static_cast<unsigned long long>(caller - text));
++    }
+     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
+     // Drop every decode still queued for it, whatever IsDecoding says: an image re-decoded while
+     // a decode was in flight has two, and the first to finish clears the flag. A decode left
