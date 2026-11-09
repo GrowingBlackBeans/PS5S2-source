@@ -29,6 +29,8 @@
 #include <pthread_np.h>
 #include <unistd.h>
 extern "C" {
+// The guest thread each emulated core runs (core/hle/kernel/physical_core.cpp).
+extern __attribute__((weak)) volatile unsigned long long eden_core_guest_tid[8];
 // The app's code, from the link (tools/unwind.ld): the summarizer maps pc values into the ELF.
 extern const char __eden_text_start[];
 extern const char __eden_text_end[];
@@ -108,7 +110,9 @@ void Signal(int, siginfo_t*, void* context) {
     sample.rsp.store(rsp); sample.rbp.store(words[136 / sizeof(uintptr_t)]);
     char marker;
     const auto here = reinterpret_cast<uintptr_t>(&marker);
-    sample.marker.store(here);
+    // CPUCore_N: the guest thread that core runs (core physical_core.cpp) instead of the handler's
+    // own stack address, which the summarizers never read.
+    sample.marker.store(target < 6 && &eden_core_guest_tid[0] != nullptr ? eden_core_guest_tid[target] : here);
     // The stack the interrupted code ran on: the thread's own, or (guest kernel contexts) a
     // Common::Fiber allocation with its registered live bounds. Unknown: low = high = 0.
     auto low = stack_low, high = stack_high;
