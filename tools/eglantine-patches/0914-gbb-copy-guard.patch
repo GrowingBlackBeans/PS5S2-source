@@ -1,0 +1,241 @@
+diff --git a/src/core/hle/service/nx2_gsv.h b/src/core/hle/service/nx2_gsv.h
+index d145bc8a35..82f684d176 100644
+--- a/src/core/hle/service/nx2_gsv.h
++++ b/src/core/hle/service/nx2_gsv.h
+@@ -1949,6 +1949,12 @@ private:
+                      "front wait); logged once",
+                      oot_front ? 1 : 0, ubo_snapshot ? 1 : 0, m_presents);
+         }
++        // EDEN_GBB_COPY_GUARD (0914): guest CPU writes from here on are the next frame's; the back
++        // retires this frame's copies once it has recorded every command list before this present.
++        if (VideoCommon::CopyGuard::Enabled()) {
++            VideoCommon::CopyGuard::cpu_frame.store(m_presents, std::memory_order_release);
++            system.GPU().RunInOrder([n = m_presents] { VideoCommon::CopyGuard::Retire(n); });
++        }
+         // EDEN_NX2_OVERWRITE_CHECK: guest CPU writes from here on are the next frame's.
+         if (VideoCore::Readback::OverwriteCheck()) {
+             VideoCore::Readback::g_present_fence.store((u64{~w[22]} << 32) | u64{w[24]},
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+index 4cc2351c92..537632489c 100644
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -34,6 +34,7 @@
+ #include "core/hle/kernel/k_page_table.h"
+ #include "core/hle/kernel/k_process.h"
+ #include "core/memory.h"
++#include "video_core/ubo_snapshot.h"
+ #include "video_core/nx2.h"
+ #include "video_core/gpu.h"
+ #include "video_core/host1x/gpu_device_memory_manager.h"
+@@ -939,7 +940,12 @@ struct Memory::Impl {
+             auto& current_area = rasterizer_write_areas[core];
+             PAddr subaddress = address >> YUZU_PAGEBITS;
+             // Unset: 0 here and in every area, so only the page decides, as before.
+-            const u64 seen = reset_areas ? gpu_dirty_managers[core].Generation() : 0;
++            const u64 seen = (reset_areas ? gpu_dirty_managers[core].Generation() : 0) +
++                             // EDEN_GBB_COPY_GUARD (0914): a new frame reports the page again, so
++                             // its first write there is copied before it lands.
++                             (VideoCommon::CopyGuard::Enabled()
++                                  ? (VideoCommon::CopyGuard::cpu_frame.load(std::memory_order_relaxed) << 32)
++                                  : 0);
+             const bool same_page = current_area.last_address == subaddress;
+             // Performance note:
+             // It may not be a good idea to assume accesses are within the same subaddress (i.e same page)
+diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
+index 9fe7b21d17..d4271d672b 100644
+--- a/src/video_core/buffer_cache/buffer_cache.h
++++ b/src/video_core/buffer_cache/buffer_cache.h
+@@ -377,6 +377,12 @@ bool BufferCache<P>::OnCPUWrite(DAddr device_addr, u64 size, bool hold_back) {
+     if (!is_dirty) {
+         return false;
+     }
++    if (VideoCommon::CopyGuard::Enabled() && hold_back) {
++        // EDEN_GBB_COPY_GUARD (0914): the write has not landed yet.
++        VideoCommon::CopyGuard::Take(device_addr, size, [&](u64 page, u8* out, u64 bytes) {
++            device_memory.ReadBlockUnsafe(page, out, bytes);
++        });
++    }
+     if (memory_tracker.IsRegionGpuModified(device_addr, size)) {
+         if (Tegra::Nx2ListCpuSync()) {
+             Nx2NoteListHostWrite(device_addr, size);
+@@ -4496,10 +4502,15 @@ void BufferCache<P>::MappedUploadMemory([[maybe_unused]] Buffer& buffer,
+         }
+         const auto& upload_staging = *staged;
+         const std::span<u8> staging_pointer = upload_staging.mapped_span;
++        thread_local std::vector<u64> guard_touched;
++        guard_touched.clear();
+         for (BufferCopy& copy : copies) {
+             u8* const src_pointer = staging_pointer.data() + copy.src_offset;
+             const DAddr device_addr = buffer.CpuAddr() + copy.dst_offset;
+             device_memory.ReadBlockUnsafe(device_addr, src_pointer, copy.size);
++            if (VideoCommon::CopyGuard::Enabled()) {
++                VideoCommon::CopyGuard::Apply(device_addr, copy.size, src_pointer, guard_touched);
++            }
+             // Large uploads are mostly geometry the host GPU now has its own copy of: TickFrame
+             // marks their guest memory cold (see TextureCache::RefreshContents).
+             if (copy.size >= 256_KiB) {
+@@ -4508,6 +4519,10 @@ void BufferCache<P>::MappedUploadMemory([[maybe_unused]] Buffer& buffer,
+             // Apply the staging offset
+             copy.src_offset += upload_staging.offset;
+         }
++        // EDEN_GBB_COPY_GUARD: these pages hold newer bytes for a later frame; upload them again then.
++        for (const u64 page : guard_touched) {
++            memory_tracker.MarkRegionAsCpuModified(page, VideoCommon::CopyGuard::PageBytes);
++        }
+         const bool can_reorder = runtime.CanReorderUpload(buffer, copies);
+         runtime.CopyBuffer(buffer, upload_staging.buffer, copies, true, can_reorder);
+         if (BufferUseMarks()) {
+diff --git a/src/video_core/ubo_snapshot.h b/src/video_core/ubo_snapshot.h
+index 27b355d90b..a4bff03b0d 100644
+--- a/src/video_core/ubo_snapshot.h
++++ b/src/video_core/ubo_snapshot.h
+@@ -100,3 +100,149 @@ inline void OnGpuWriteInPlace(u64 device, size_t size, Tegra::MaxwellDeviceMemor
+ void Reset();
+ 
+ } // namespace VideoCommon::UboSnapshot
++
++// EDEN_GBB_COPY_GUARD=1 (GrowingBlackBeans, patch 0914): copy instead of wait. With the game a
++// frame ahead, it rewrites guest memory the GPU back thread still has to upload for the frame it
++// records (EDEN_NX2_OVERWRITE_CHECK: storage buffers, graphics and compute). The first CPU write
++// to a GPU-cached page while the back has not finished the frame before it copies the page's
++// bytes first (BufferCache::OnCPUWrite runs before the write lands); the back's buffer uploads for
++// that frame take the copy, and the page is marked CPU-modified again so later frames upload the
++// new bytes. The presents number the frames: CPU writes after present P belong to frame P + 1,
++// and a copy taken then (tag P + 1) holds the page as frame P left it.
++#include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
++#include "common/logging/log.h"
++
++namespace VideoCommon::CopyGuard {
++
++inline bool Enabled() {
++    static const bool on = [] {
++        const char* const value = std::getenv("EDEN_GBB_COPY_GUARD");
++        return value != nullptr && value[0] == '1';
++    }();
++    return on;
++}
++
++/// Presents so far: CPU writes now belong to frame cpu_frame + 1.
++inline std::atomic<u64> cpu_frame{0};
++/// The last present whose command lists the back has recorded.
++inline std::atomic<u64> back_done{0};
++
++constexpr u64 PageBytes = 4096;
++constexpr u64 MaxPages = 16384; // 64 MiB of copies at most
++
++struct Copy {
++    u64 tag;
++    std::unique_ptr<u8[]> bytes;
++};
++struct Store {
++    std::mutex mutex;
++    std::unordered_map<u64, std::vector<Copy>> pages;
++    u64 held{};
++    u64 taken{};
++    u64 used{};
++    u64 refused{};
++    std::atomic<bool> any{false};
++};
++inline Store& GetStore() {
++    static Store store;
++    return store;
++}
++
++/// CPU thread, before a write to [addr, addr + size) lands. `read(page, out, bytes)` reads guest
++/// memory as it is now.
++template <typename Read>
++void Take(u64 addr, u64 size, Read&& read) {
++    const u64 presented = cpu_frame.load(std::memory_order_acquire);
++    if (back_done.load(std::memory_order_acquire) >= presented || size == 0) {
++        return; // the back has every frame before this one
++    }
++    const u64 tag = presented + 1;
++    Store& store = GetStore();
++    std::scoped_lock lock{store.mutex};
++    for (u64 page = addr & ~(PageBytes - 1); page < addr + size; page += PageBytes) {
++        std::vector<Copy>& copies = store.pages[page];
++        bool have = false;
++        for (const Copy& copy : copies) {
++            have = have || copy.tag == tag;
++        }
++        if (have) {
++            continue;
++        }
++        if (store.held >= MaxPages) {
++            ++store.refused;
++            continue;
++        }
++        Copy copy{tag, std::make_unique<u8[]>(PageBytes)};
++        read(page, copy.bytes.get(), PageBytes);
++        copies.push_back(std::move(copy));
++        ++store.held;
++        ++store.taken;
++    }
++    store.any.store(true, std::memory_order_release);
++}
++
++/// GPU back thread, after an upload read [addr, addr + size) of guest memory into `dst`: the bytes
++/// of pages the CPU rewrote for a later frame are put back as the back's frame left them. The
++/// pages are appended to `touched` (the caller marks them CPU-modified again).
++inline bool Apply(u64 addr, u64 size, u8* dst, std::vector<u64>& touched) {
++    Store& store = GetStore();
++    if (!store.any.load(std::memory_order_acquire)) {
++        return false;
++    }
++    const u64 frame = back_done.load(std::memory_order_acquire) + 1;
++    bool applied = false;
++    std::scoped_lock lock{store.mutex};
++    for (u64 page = addr & ~(PageBytes - 1); page < addr + size; page += PageBytes) {
++        const auto it = store.pages.find(page);
++        if (it == store.pages.end()) {
++            continue;
++        }
++        const Copy* best = nullptr;
++        for (const Copy& copy : it->second) {
++            if (copy.tag > frame && (best == nullptr || copy.tag < best->tag)) {
++                best = &copy;
++            }
++        }
++        if (best == nullptr) {
++            continue;
++        }
++        const u64 lo = (std::max)(addr, page);
++        const u64 hi = (std::min)(addr + size, page + PageBytes);
++        std::memcpy(dst + (lo - addr), best->bytes.get() + (lo - page), hi - lo);
++        touched.push_back(page);
++        ++store.used;
++        applied = true;
++    }
++    return applied;
++}
++
++/// GPU back thread, in order after present n's command lists: copies only frames up to n needed
++/// are dropped.
++inline void Retire(u64 n) {
++    back_done.store(n, std::memory_order_release);
++    Store& store = GetStore();
++    std::scoped_lock lock{store.mutex};
++    for (auto it = store.pages.begin(); it != store.pages.end();) {
++        auto& copies = it->second;
++        const size_t before = copies.size();
++        std::erase_if(copies, [n](const Copy& copy) { return copy.tag <= n + 1; });
++        store.held -= before - copies.size();
++        it = copies.empty() ? store.pages.erase(it) : std::next(it);
++    }
++    store.any.store(!store.pages.empty(), std::memory_order_release);
++    if (n % 300 == 0) {
++        LOG_INFO(HW_GPU, "EDEN_GBB_COPY_GUARD at present {}: {} pages copied, {} uploads used a copy, "
++                         "{} refused (over {} MiB), {} held",
++                 n, store.taken, store.used, store.refused, MaxPages * PageBytes >> 20, store.held);
++        store.taken = store.used = store.refused = 0;
++    }
++}
++
++} // namespace VideoCommon::CopyGuard
