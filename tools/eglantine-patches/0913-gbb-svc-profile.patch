@@ -1,5 +1,5 @@
 diff --git a/src/core/hle/kernel/svc.cpp b/src/core/hle/kernel/svc.cpp
-index e7f77541aa..1c8beb32e5 100644
+index e7f77541aa..c89dd757ac 100644
 --- a/src/core/hle/kernel/svc.cpp
 +++ b/src/core/hle/kernel/svc.cpp
 @@ -6,6 +6,10 @@
@@ -13,7 +13,7 @@ index e7f77541aa..1c8beb32e5 100644
  #include <cstdlib>
  #include <cstring>
  #include <type_traits>
-@@ -2502,6 +2506,146 @@ static void Call64(Core::System& system, u32 imm, std::span<uint64_t, 8> args) {
+@@ -2502,6 +2506,158 @@ static void Call64(Core::System& system, u32 imm, std::span<uint64_t, 8> args) {
      default: UNREACHABLE_MSG("Unhandled SVC {:#x}!", imm);
      }
  }
@@ -38,11 +38,13 @@ index e7f77541aa..1c8beb32e5 100644
 +    u64 wake_ns{};
 +    u64 wake_max_ns{};
 +    std::array<u64, 5> wake_hist{}; // <50 us, <200 us, <1 ms, <5 ms, more
++    std::array<std::pair<u64, u64>, 16> wakers{}; // signalling thread id, wakes
 +};
 +// The last SignalToAddress per address (any thread), for the wake latency above.
 +struct GbbSignalSlot {
 +    std::atomic<u64> address{};
 +    std::atomic<s64> when_ns{};
++    std::atomic<u64> signaler{};
 +};
 +std::array<GbbSignalSlot, 1024>& GbbSignalSlots() {
 +    static std::array<GbbSignalSlot, 1024> slots{};
@@ -55,9 +57,9 @@ index e7f77541aa..1c8beb32e5 100644
 +GbbSignalSlot& GbbSlot(u64 address) {
 +    return GbbSignalSlots()[((address >> 2) ^ (address >> 12)) % 1024];
 +}
-+std::array<GbbSvcProfile, 8>& GbbSvcProfiles() {
-+    static std::array<GbbSvcProfile, 8> profiles = [] {
-+        std::array<GbbSvcProfile, 8> out{};
++std::array<GbbSvcProfile, 16>& GbbSvcProfiles() {
++    static std::array<GbbSvcProfile, 16> profiles = [] {
++        std::array<GbbSvcProfile, 16> out{};
 +        const char* text = std::getenv("EDEN_GBB_SVC_PROFILE");
 +        size_t n = 0;
 +        for (const char* at = text; at != nullptr && *at != 0 && n < out.size();) {
@@ -116,6 +118,7 @@ index e7f77541aa..1c8beb32e5 100644
 +            profile.wake_ns += wake;
 +            profile.wake_max_ns = (std::max)(profile.wake_max_ns, wake);
 +            ++profile.wake_hist[wake < 50'000 ? 0 : wake < 200'000 ? 1 : wake < 1'000'000 ? 2 : wake < 5'000'000 ? 3 : 4];
++            GbbAddTo(profile.wakers, slot.signaler.load(std::memory_order_relaxed), 1);
 +        }
 +    }
 +    if (code == 0x35) GbbAddTo(profile.signal_addr, a0, 1);
@@ -143,13 +146,22 @@ index e7f77541aa..1c8beb32e5 100644
 +             "EDEN_GBB_SVCPROF t{} {:.0f} ms, {} frames ({:.1f} ms/frame): in svc {:.0f} ms ({:.1f}/frame), "
 +             "outside {:.0f} ms ({:.1f}/frame){} | waits at{} | signals{} | woken by a signal {} times "
 +             "({:.1f}/frame), signal to running {:.0f} us avg, {:.2f} ms/frame, max {:.2f} ms, "
-+             "<50us {} <200us {} <1ms {} <5ms {} more {}",
++             "<50us {} <200us {} <1ms {} <5ms {} more {} | woken by{}",
 +             profile.id, wall_ms, frames, frames != 0 ? wall_ms / frames : 0.0, total / 1e6,
 +             total / 1e6 * per, wall_ms - total / 1e6, (wall_ms - total / 1e6) * per, calls,
 +             GbbTop(profile.wait_addr, true), GbbTop(profile.signal_addr, false), profile.wakes,
 +             profile.wakes * per, profile.wakes ? profile.wake_ns / 1e3 / profile.wakes : 0.0,
 +             profile.wake_ns / 1e6 * per, profile.wake_max_ns / 1e6, profile.wake_hist[0],
-+             profile.wake_hist[1], profile.wake_hist[2], profile.wake_hist[3], profile.wake_hist[4]);
++             profile.wake_hist[1], profile.wake_hist[2], profile.wake_hist[3], profile.wake_hist[4],
++             [&] {
++                 auto table = profile.wakers;
++                 std::sort(table.begin(), table.end(), [](auto& a, auto& b) { return a.second > b.second; });
++                 std::string out;
++                 for (size_t i = 0; i < 6 && table[i].second != 0; ++i) {
++                     out += fmt::format(" t{}x{}", table[i].first, table[i].second);
++                 }
++                 return out;
++             }());
 +    const u64 id = profile.id;
 +    profile = {};
 +    profile.id = id;
@@ -160,7 +172,7 @@ index e7f77541aa..1c8beb32e5 100644
  void Call(Core::System& system, u32 imm) {
      auto& kernel = system.Kernel();
      auto& process = GetCurrentProcess(kernel);
-@@ -2543,6 +2687,15 @@ void Call(Core::System& system, u32 imm) {
+@@ -2543,6 +2699,16 @@ void Call(Core::System& system, u32 imm) {
              LOG_INFO(Kernel_SVC, "svc 0x18 t{} waits on{}", GetCurrentThread(kernel).GetThreadId(), list);
          }
      }
@@ -168,6 +180,7 @@ index e7f77541aa..1c8beb32e5 100644
 +    if (imm == 0x35 && GbbSvcProfiles()[0].id != ~u64{}) {
 +        GbbSignalSlot& slot = GbbSlot(GetArg64(args, 0));
 +        slot.address.store(GetArg64(args, 0), std::memory_order_relaxed);
++        slot.signaler.store(GetCurrentThread(kernel).GetThreadId(), std::memory_order_relaxed);
 +        slot.when_ns.store(GbbNowNs(), std::memory_order_release);
 +    }
 +    const auto gbb_start = gbb_profile != nullptr ? std::chrono::steady_clock::now()
@@ -176,7 +189,7 @@ index e7f77541aa..1c8beb32e5 100644
      if (CallNx2OotZstd(system, imm, args)) {
          // EDEN_UP_OOT_NATIVE_ZSTD: Ocarina of Time native zstd (svc 0xF0-0xF2, svc_nx2_zstd.cpp).
          // Only the built-in patch of that switch puts these SVCs into the game.
-@@ -2594,6 +2747,11 @@ void Call(Core::System& system, u32 imm) {
+@@ -2594,6 +2760,11 @@ void Call(Core::System& system, u32 imm) {
                   GetCurrentThread(kernel).GetThreadId(), GetArg64(args, 0), GetArg64(args, 1),
                   GetArg64(args, 2));
      }
