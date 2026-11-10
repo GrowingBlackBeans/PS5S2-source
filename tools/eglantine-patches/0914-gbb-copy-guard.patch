@@ -110,7 +110,7 @@ index 27b355d90b..a4bff03b0d 100644
 +#include <mutex>
 +#include <unordered_map>
 +#include <vector>
-+#include "common/logging/log.h"
++#include "common/logging.h"
 +
 +namespace VideoCommon::CopyGuard {
 +
