@@ -57,6 +57,7 @@ cmake -S "$scratch/source" -B "$scratch/native-local" -G Ninja \
     -DEDEN_DEV_PROFILE="${EDEN_DEV_PROFILE:-OFF}" \
     -DEDEN_DEV_PROFILE_TITLE="${EDEN_DEV_PROFILE_TITLE:-$(cat "$root/.local/dev-profile-title" 2>/dev/null || true)}" \
     -DEDEN_DEV_WAIT_CALLERS="${EDEN_DEV_WAIT_CALLERS:-OFF}" \
+    -DEDEN_SAMPLER_FRAME_POINTERS="${EDEN_SAMPLER_FRAME_POINTERS:-OFF}" \
     -DCMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH=ON \
     -DCMAKE_PROJECT_yuzu_INCLUDE="$root/headless/inject.cmake" \
     -DEDEN_GPU_PROBE="$probe" -DENABLE_QT=OFF -DYUZU_CMD=OFF -DYUZU_ROOM=OFF -DYUZU_ROOM_STANDALONE=OFF \
