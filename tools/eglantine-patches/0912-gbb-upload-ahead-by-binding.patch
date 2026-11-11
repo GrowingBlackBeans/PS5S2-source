@@ -1,0 +1,175 @@
+diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
+index 177dc1e952..14e939bace 100644
+--- a/src/video_core/buffer_cache/buffer_cache.h
++++ b/src/video_core/buffer_cache/buffer_cache.h
+@@ -1292,6 +1292,7 @@ bool BufferCache<P>::DMACopy(GPUVAddr src_address, GPUVAddr dest_address, u64 am
+     }
+     auto& src_buffer = slot_buffers[buffer_a];
+     auto& dest_buffer = slot_buffers[buffer_b];
++    gbb_sync_kind = 0; // 0912
+     SynchronizeBuffer(src_buffer, *cpu_src_address, static_cast<u32>(amount));
+     SynchronizeBuffer(dest_buffer, *cpu_dest_address, static_cast<u32>(amount));
+     std::array copies{BufferCopy{
+@@ -1420,6 +1421,7 @@ std::pair<typename P::Buffer*, u32> BufferCache<P>::ObtainCPUBuffer(
+     // synchronize op
+     switch (sync_info) {
+     case ObtainBufferSynchronize::FullSynchronize:
++        gbb_sync_kind = 0; // 0912
+         SynchronizeBuffer(buffer, device_addr, size);
+         break;
+     default:
+@@ -2231,6 +2233,23 @@ void BufferCache<P>::OverwriteCloseWindow(u64 present_number) {
+                  summary.frames, summary.frames_ahead_writes, summary.frames_ahead_reads,
+                  summary.frames_early_writes, summary.frames_both, overwrite_kind_total[0],
+                  overwrite_kind_total[1], overwrite_kind_total[2]);
++        {
++            // 0912: the upload ahead reads by the binding they were synchronized for.
++            static constexpr const char* names[13] = {"other", "index", "vertex", "indirect",
++                "gfx uniform", "gfx storage", "gfx texbuf", "tfb", "compute uniform",
++                "compute storage", "compute texbuf", "?", "?"};
++            std::string parts;
++            for (size_t k = 0; k < 13; ++k) {
++                if (gbb_upload_kind_reads[k] != 0) {
++                    parts += fmt::format("{}{} {} ({} KiB)", parts.empty() ? "" : ", ", names[k],
++                                         gbb_upload_kind_reads[k], gbb_upload_kind_bytes[k] >> 10);
++                }
++            }
++            LOG_INFO(HW_GPU, "OverwriteCheck 5 s upload ahead reads by binding: {}",
++                     parts.empty() ? std::string{"none"} : parts);
++            gbb_upload_kind_reads = {};
++            gbb_upload_kind_bytes = {};
++        }
+         overwrite_kind_total = {};
+         const u64 lines = summary.lines;
+         summary = {};
+@@ -2435,6 +2454,7 @@ void BufferCache<P>::BindHostIndexBuffer() {
+     const u32 size = channel_state->index_buffer.size;
+     const auto& draw_state = maxwell3d->draw_manager.draw_state;
+     if (draw_state.inline_index_draw_indexes.empty()) {
++        gbb_sync_kind = 1; // 0912
+         SynchronizeBuffer(buffer, channel_state->index_buffer.device_addr, size);
+     } else if (size != 0) {
+         if constexpr (USE_MEMORY_MAPS_FOR_UPLOADS) {
+@@ -2560,6 +2580,7 @@ void BufferCache<P>::BindHostVertexBuffers() {
+                                   : ~u64{0};
+             if (epoch == ~u64{0} || synced.epoch != epoch || synced.buffer_id != binding.buffer_id ||
+                 synced.device_addr != binding.device_addr || synced.size != binding.size) {
++                gbb_sync_kind = 2; // 0912
+                 SynchronizeBuffer(buffer, binding.device_addr, binding.size);
+                 synced = {binding.buffer_id, binding.device_addr, binding.size, epoch};
+             }
+@@ -2601,6 +2622,7 @@ void BufferCache<P>::BindHostVertexBuffers() {
+             const Binding& binding = channel_state->vertex_buffers[index];
+             Buffer& buffer = slot_buffers[binding.buffer_id];
+             TouchBuffer(buffer, binding.buffer_id);
++            gbb_sync_kind = 2; // 0912
+             SynchronizeBuffer(buffer, binding.device_addr, binding.size);
+             if (!flags[Dirty::VertexBuffer0 + index]) {
+                 continue;
+@@ -2639,6 +2661,7 @@ void BufferCache<P>::BindHostDrawIndirectBuffers() {
+     const auto bind_buffer = [this](const Binding& binding) {
+         Buffer& buffer = slot_buffers[binding.buffer_id];
+         TouchBuffer(buffer, binding.buffer_id);
++        gbb_sync_kind = 3; // 0912
+         SynchronizeBuffer(buffer, binding.device_addr, binding.size);
+         if (BufferUseMarks()) {
+             // MythosOfs/Orchid 225ed15fb3: the draw reads these parameters: keep later uploads
+@@ -2868,6 +2891,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32
+                   "streamed",
+                   stage, index, device_addr, size);
+     }
++    gbb_sync_kind = 4; // 0912
+     if (SynchronizeBuffer(buffer, device_addr, size)) {
+         ++channel_state->uniform_cache_hits[0];
+     }
+@@ -3202,6 +3226,7 @@ bool BufferCache<P>::BindMultiRangeStorage(const Binding& binding, bool is_writt
+             const MultiRangeSegment& segment = pool[binding.segment_first + index];
+             Buffer& buffer = slot_buffers[segment.buffer_id];
+             TouchBuffer(buffer, segment.buffer_id);
++            gbb_sync_kind = 5; // 0912
+             if (SynchronizeBuffer(buffer, segment.device_addr, segment.size)) {
+                 runtime.InvalidateMultiRange(key);
+             }
+@@ -3236,6 +3261,7 @@ void BufferCache<P>::BindHostGraphicsStorageBuffers(size_t stage) {
+         Buffer& buffer = slot_buffers[binding.buffer_id];
+         TouchBuffer(buffer, binding.buffer_id);
+         const u32 size = binding.size;
++        gbb_sync_kind = 5; // 0912
+         SynchronizeBuffer(buffer, binding.device_addr, size);
+ 
+         const u32 offset = buffer.Offset(binding.device_addr);
+@@ -3260,6 +3286,7 @@ void BufferCache<P>::BindHostGraphicsTextureBuffers(size_t stage) {
+         const TextureBufferBinding& binding = channel_state->texture_buffers[stage][index];
+         Buffer& buffer = slot_buffers[binding.buffer_id];
+         const u32 size = binding.size;
++        gbb_sync_kind = 6; // 0912
+         SynchronizeBuffer(buffer, binding.device_addr, size);
+ 
+         const bool is_written = ((channel_state->written_texture_buffers[stage] >> index) & 1) != 0;
+@@ -3301,6 +3328,7 @@ void BufferCache<P>::BindHostTransformFeedbackBuffers() {
+             Buffer& buffer = slot_buffers[binding.buffer_id];
+             TouchBuffer(buffer, binding.buffer_id);
+             size = binding.size;
++            gbb_sync_kind = 7; // 0912
+             SynchronizeBuffer(buffer, binding.device_addr, size);
+             MarkWrittenBuffer(binding.buffer_id, binding.device_addr, size);
+             offset = buffer.Offset(binding.device_addr);
+@@ -3359,6 +3387,7 @@ void BufferCache<P>::BindHostComputeUniformBuffers() {
+             }
+         }
+ 
++        gbb_sync_kind = 8; // 0912
+         SynchronizeBuffer(buffer, binding.device_addr, size);
+ 
+         buffer.MarkUsage(offset, size);
+@@ -3390,6 +3419,7 @@ void BufferCache<P>::BindHostComputeStorageBuffers() {
+         Buffer& buffer = slot_buffers[binding.buffer_id];
+         TouchBuffer(buffer, binding.buffer_id);
+         const u32 size = binding.size;
++        gbb_sync_kind = 9; // 0912
+         SynchronizeBuffer(buffer, binding.device_addr, size);
+ 
+         const u32 offset = buffer.Offset(binding.device_addr);
+@@ -3417,6 +3447,7 @@ void BufferCache<P>::BindHostComputeTextureBuffers() {
+         const TextureBufferBinding& binding = channel_state->compute_texture_buffers[index];
+         Buffer& buffer = slot_buffers[binding.buffer_id];
+         const u32 size = binding.size;
++        gbb_sync_kind = 10; // 0912
+         SynchronizeBuffer(buffer, binding.device_addr, size);
+ 
+         const bool is_written =
+@@ -4563,6 +4594,7 @@ bool BufferCache<P>::InlineMemoryImplementation(DAddr dest_address, size_t copy_
+             return false;
+         }
+     }
++    gbb_sync_kind = 0; // 0912
+     SynchronizeBuffer(buffer, dest_address, static_cast<u32>(copy_size));
+ 
+     if constexpr (USE_MEMORY_MAPS_FOR_UPLOADS) {
+diff --git a/src/video_core/buffer_cache/buffer_cache_base.h b/src/video_core/buffer_cache/buffer_cache_base.h
+index dc7a0a7243..0d4386480c 100644
+--- a/src/video_core/buffer_cache/buffer_cache_base.h
++++ b/src/video_core/buffer_cache/buffer_cache_base.h
+@@ -1093,9 +1093,22 @@ private:
+         ++overwrite_counts.ahead_kind_reads[kind];
+         overwrite_counts.ahead_kind_bytes[kind] += bytes;
+         ++overwrite_kind_total[kind];
++        if (kind == 2) {
++            const u32 sub = (std::min)(gbb_sync_kind, 12U);
++            ++gbb_upload_kind_reads[sub];
++            gbb_upload_kind_bytes[sub] += bytes;
++        }
+     }
+     /// Ahead reads per kind since the last 5 s summary (EDEN_NX2_OVERWRITE_CHECK).
+     std::array<u64, 3> overwrite_kind_total{};
++    /// GrowingBlackBeans (patch 0912): which binding the buffer upload behind an ahead read was
++    /// for, set before each SynchronizeBuffer call. 0 other (DMA copy, CPU buffer, inline data),
++    /// 1 index, 2 vertex, 3 indirect, 4 graphics uniform (synced), 5 graphics storage,
++    /// 6 graphics texture buffer, 7 transform feedback, 8 compute uniform (synced),
++    /// 9 compute storage, 10 compute texture buffer. Counted per 5 s summary.
++    u32 gbb_sync_kind = 0;
++    std::array<u64, 13> gbb_upload_kind_reads{};
++    std::array<u64, 13> gbb_upload_kind_bytes{};
+     struct OverwriteCounts {
+         u64 ahead_writes{};
+         u64 ahead_write_bytes{};
