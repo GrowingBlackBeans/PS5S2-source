@@ -56,14 +56,14 @@ void GpuTimeBegin(const Device& device, vk::CommandBuffer cmdbuf) {
             .pipelineStatistics = 0,
         });
         gpu_time.report = std::chrono::steady_clock::now();
-        std::printf("EDEN_GPU_TIME_INIT period_ns=%.9f valid_bits=%u slots=%u\n",
+        std::fprintf(stderr, "EDEN_GPU_TIME_INIT period_ns=%.9f valid_bits=%u slots=%u\n",
                     gpu_time.period_ns, gpu_time.valid_bits, GpuTimeProbe::SLOTS);
-        std::printf("EDEN_GPU_SUBMIT_ANCHOR address=%p coverage=upload+graphics\n",
+        std::fprintf(stderr, "EDEN_GPU_SUBMIT_ANCHOR address=%p coverage=upload+graphics\n",
                     reinterpret_cast<void*>(&GpuTimeCountOrigin));
     }
     if (gpu_time.next - gpu_time.first_pending >= GpuTimeProbe::SLOTS) {
         gpu_time.failed = true; // results stopped arriving; never overwrite a pending slot
-        std::printf("EDEN_GPU_TIME failed=ring\n");
+        std::fprintf(stderr, "EDEN_GPU_TIME failed=ring\n");
         return;
     }
     gpu_time.current = static_cast<u32>(gpu_time.next++ % GpuTimeProbe::SLOTS);
@@ -95,7 +95,7 @@ void GpuTimeCollect(const Device& device) {
     const auto now = std::chrono::steady_clock::now();
     const auto wall = std::chrono::duration_cast<std::chrono::nanoseconds>(now - gpu_time.report).count();
     if (wall >= 5'000'000'000) {
-        std::printf("EDEN_GPU_TIME wall_ms=%.1f busy_ms=%.1f submissions=%llu max_ms=%.2f cumulative_ns=%llu cumulative_submissions=%llu pending=%llu\n", wall / 1e6,
+        std::fprintf(stderr, "EDEN_GPU_TIME wall_ms=%.1f busy_ms=%.1f submissions=%llu max_ms=%.2f cumulative_ns=%llu cumulative_submissions=%llu pending=%llu\n", wall / 1e6,
                     gpu_time.busy_ns / 1e6, static_cast<unsigned long long>(gpu_time.submissions),
                     gpu_time.max_ns / 1e6, static_cast<unsigned long long>(gpu_time.total_ns),
                     static_cast<unsigned long long>(gpu_time.total_submissions),
@@ -105,11 +105,11 @@ void GpuTimeCollect(const Device& device) {
         for (u32 i = 0; i < gpu_time.origin_slots; ++i) {
             auto& row = gpu_time.origins[i];
             origin_total += row.count;
-            if (row.count) std::printf("EDEN_GPU_SUBMIT_ORIGIN caller=%p finish=%d count=%llu\n",
+            if (row.count) std::fprintf(stderr, "EDEN_GPU_SUBMIT_ORIGIN caller=%p finish=%d count=%llu\n",
                 row.origin.caller, int(row.origin.finish), static_cast<unsigned long long>(row.count));
             row.count = 0;
         }
-        std::printf("EDEN_GPU_SUBMIT_TOTAL count=%llu overflow=%llu\n",
+        std::fprintf(stderr, "EDEN_GPU_SUBMIT_TOTAL count=%llu overflow=%llu\n",
                     static_cast<unsigned long long>(origin_total),
                     static_cast<unsigned long long>(gpu_time.origin_overflow));
         gpu_time.origin_overflow = 0;
