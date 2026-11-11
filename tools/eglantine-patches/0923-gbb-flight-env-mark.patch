@@ -1,5 +1,5 @@
 diff --git a/src/video_core/gbb_trace.h b/src/video_core/gbb_trace.h
-index 83db442202..2218a655c0 100644
+index 83db442202..2af8b0e4db 100644
 --- a/src/video_core/gbb_trace.h
 +++ b/src/video_core/gbb_trace.h
 @@ -9,6 +9,7 @@
@@ -10,7 +10,7 @@ index 83db442202..2218a655c0 100644
  #include <vector>
  #include <unistd.h>
  
-@@ -30,6 +31,17 @@
+@@ -30,6 +31,19 @@
  ///   turns it into a per-frame table and a Perfetto trace. Events: present begin / waited / end, the front's
  ///   waits on the back (site, start, end), the back's busy batches (start, end, ring words), guest syncpoint
  ///   increments (id, value), fence pops on the fencing thread, shaders built on the GPU thread.
@@ -25,10 +25,12 @@ index 83db442202..2218a655c0 100644
 +///   the process actually has (the effective env, for checking a run's env.txt), when any of these switches is set.
 +/// Marker (headless pad.cpp, 0923): touchpad + R3 logs "EDEN_GBB_MARK n=<k>" and records a Mark event: press it
 +///   when you see a flash or start walking. Neither button reaches the game while the chord is held.
++extern "C" char** environ; // the process environment (POSIX), for EDEN_GBB_ENV
++
  namespace VideoCore::GbbTrace {
  
  enum class Ev : u32 {
-@@ -41,6 +53,7 @@ enum class Ev : u32 {
+@@ -41,6 +55,7 @@ enum class Ev : u32 {
      GuestIncr,        // a = syncpoint id, b = new guest value
      FencePop,         // a = fences popped in the batch, b = start of the host wait ns
      Pipeline,         // a = 0 graphics / 1 compute, b = start ns
@@ -36,7 +38,7 @@ index 83db442202..2218a655c0 100644
  };
  
  struct Event {
-@@ -81,6 +94,27 @@ inline const TimelineConfig& Timeline() {
+@@ -81,6 +96,27 @@ inline const TimelineConfig& Timeline() {
      return cfg;
  }
  
@@ -64,7 +66,7 @@ index 83db442202..2218a655c0 100644
  struct State {
      // vitals (relaxed atomics; read and reset once a second by the present thread)
      std::atomic<u64> back_busy_ns{}, back_words{}, front_wait_ns{}, front_waits{}, gpu_busy_ns{}, gpu_subs{},
-@@ -93,6 +127,11 @@ struct State {
+@@ -93,6 +129,11 @@ struct State {
      std::atomic<u32> threads{};
      u64 first_present_ns{}, window_start_ns{}, window_end_ns{};
      bool done{};
@@ -76,7 +78,7 @@ index 83db442202..2218a655c0 100644
      // present-thread only
      u64 last_present_ns{}, second_start_ns{}, wait_ns{};
      std::vector<u64> frames_ns;
-@@ -104,7 +143,7 @@ inline State& Get() {
+@@ -104,7 +145,7 @@ inline State& Get() {
  }
  
  inline bool Any() {
@@ -85,7 +87,7 @@ index 83db442202..2218a655c0 100644
  }
  
  inline u32 ThreadIndex() {
-@@ -118,7 +157,9 @@ inline void Record(Ev type, u32 a, u64 b, u64 ns) {
+@@ -118,7 +159,9 @@ inline void Record(Ev type, u32 a, u64 b, u64 ns) {
          return;
      }
      const u64 i = s.next.fetch_add(1, std::memory_order_relaxed);
@@ -96,7 +98,7 @@ index 83db442202..2218a655c0 100644
          s.ring[i] = Event{ns, static_cast<u32>(type) | (ThreadIndex() << 8), a, b};
      }
  }
-@@ -169,6 +210,61 @@ inline void GpuBusy(u64 ns) {
+@@ -169,6 +212,60 @@ inline void GpuBusy(u64 ns) {
      s.gpu_subs.fetch_add(1, std::memory_order_relaxed);
  }
  
@@ -108,7 +110,6 @@ index 83db442202..2218a655c0 100644
 +}
 +
 +inline void LogEnv() {
-+    extern char** environ;
 +    std::vector<std::string> vars;
 +    for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
 +        const std::string v{*e};
@@ -158,7 +159,7 @@ index 83db442202..2218a655c0 100644
  inline void WriteTimeline() {
      State& s = Get();
      s.recording.store(false, std::memory_order_relaxed);
-@@ -196,7 +292,28 @@ inline void Present(u64 number, u32 fence_id, u32 fence_value, u64 begin_ns, u64
+@@ -196,7 +293,28 @@ inline void Present(u64 number, u32 fence_id, u32 fence_value, u64 begin_ns, u64
      if (!Any()) return;
      State& s = Get();
      const auto& tl = Timeline();
