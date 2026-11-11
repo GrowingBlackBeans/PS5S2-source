@@ -265,7 +265,7 @@ index 4cc2351c92..9c437f0e9f 100644
              v_address, []() {}, []() {});
          constexpr size_t sys_core = Core::Hardware::NUM_CPU_CORES - 1;
 diff --git a/src/dynarmic/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/src/dynarmic/backend/x64/a64_interface.cpp
-index bb072129e7..d87f980b27 100644
+index bb072129e7..05964f0017 100644
 --- a/src/dynarmic/src/dynarmic/backend/x64/a64_interface.cpp
 +++ b/src/dynarmic/src/dynarmic/backend/x64/a64_interface.cpp
 @@ -27,6 +27,10 @@
@@ -279,26 +279,21 @@ index bb072129e7..d87f980b27 100644
  namespace Dynarmic::A64 {
  
  using namespace Backend::X64;
-@@ -254,13 +258,18 @@ private:
+@@ -254,6 +258,14 @@ private:
          block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
  
          // JIT Compile
-+        const unsigned long long eden_compile_start = eden_gbb_cost_jit ? __rdtsc() : 0; // 0917
++        // 0917: reports the compile's ticks when this function returns (the section below is
++        // replaced by the PS5 build, so the timer sits before it).
++        struct EdenCompileTimer {
++            unsigned long long start;
++            ~EdenCompileTimer() {
++                if (start != 0) eden_gbb_cost_jit(__rdtsc() - start);
++            }
++        } eden_compile_timer{eden_gbb_cost_jit ? __rdtsc() : 0ULL};
          const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
          // LocationDescriptor ctor() does important ops (like tflags) do not skip
          auto const arch_descriptor = A64::LocationDescriptor{descriptor};
-         ir_block.Reset(arch_descriptor);
-         A64::Translate(ir_block, arch_descriptor, get_code, {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct});
-         Optimization::Optimize(ir_block, conf, polyfill_options);
--        return emitter.Emit(ir_block).entrypoint;
-+        const CodePtr entry = emitter.Emit(ir_block).entrypoint;
-+        if (eden_compile_start != 0) {
-+            eden_gbb_cost_jit(__rdtsc() - eden_compile_start);
-+        }
-+        return entry;
-     }
- 
-     void PerformRequestedCacheInvalidation(HaltReason hr) {
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 index e3f21bd2aa..6dc178e3e4 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
