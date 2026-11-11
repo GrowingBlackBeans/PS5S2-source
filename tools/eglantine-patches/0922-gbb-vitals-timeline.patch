@@ -312,7 +312,7 @@ index 0000000000..83db442202
 +
 +} // namespace VideoCore::GbbTrace
 diff --git a/src/video_core/gpu_split.cpp b/src/video_core/gpu_split.cpp
-index bb4ed55cb3..20b3f77441 100644
+index bb4ed55cb3..9dc8ff1d50 100644
 --- a/src/video_core/gpu_split.cpp
 +++ b/src/video_core/gpu_split.cpp
 @@ -33,6 +33,7 @@
@@ -341,7 +341,7 @@ index bb4ed55cb3..20b3f77441 100644
          // Before any entry runs, so a front that sees these entries consumed also sees this.
          back_quiet.store(false, std::memory_order_seq_cst);
          g_back_busy.store(true, std::memory_order_relaxed);
-@@ -1331,6 +1336,9 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
+@@ -1331,9 +1336,18 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
              }
          }
          g_back_busy.store(false, std::memory_order_release);
@@ -351,6 +351,15 @@ index bb4ed55cb3..20b3f77441 100644
          consumed.store(read_position, std::memory_order_release);
      }
      back_running.store(false, std::memory_order_release);
+ }
+ 
+ } // namespace VideoCommon
++
++// GrowingBlackBeans 0922: the EDEN_GPU_TIME probe (headless gpu_time_probe.inc, included inside namespace Vulkan)
++// reports each submission's host GPU time here for EDEN_GBB_VITALS.
++extern "C" void eden_gbb_trace_gpu_busy(unsigned long long ns) {
++    VideoCore::GbbTrace::GpuBusy(static_cast<u64>(ns));
++}
 diff --git a/src/video_core/host1x/syncpoint_manager.cpp b/src/video_core/host1x/syncpoint_manager.cpp
 index 92c4eae988..473f85c914 100644
 --- a/src/video_core/host1x/syncpoint_manager.cpp
