@@ -53,10 +53,10 @@ index 5461067697..7cbe7e4335 100644
 +}
 diff --git a/src/core/gbb_cost.h b/src/core/gbb_cost.h
 new file mode 100644
-index 0000000000..f0a10f7584
+index 0000000000..c78a04a831
 --- /dev/null
 +++ b/src/core/gbb_cost.h
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,96 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// EDEN_GBB_COST=1 (GrowingBlackBeans, patch 0917): where a guest thread's time outside its SVCs goes
 +// besides its own translated code. For the guest threads EDEN_GBB_SVC_PROFILE names, host time in:
@@ -97,19 +97,21 @@ index 0000000000..f0a10f7584
 +}
 +
 +inline std::array<Slot, 16>& Slots() {
-+    static std::array<Slot, 16> slots = [] {
-+        std::array<Slot, 16> out{};
++    // Built in place: a slot holds atomics, which can't be copied.
++    static std::array<Slot, 16> slots;
++    static const bool filled = [] {
 +        const char* text = std::getenv("EDEN_GBB_SVC_PROFILE");
 +        size_t n = 0;
-+        for (const char* at = text; at != nullptr && *at != 0 && n < out.size();) {
++        for (const char* at = text; at != nullptr && *at != 0 && n < slots.size();) {
 +            char* end = nullptr;
 +            const u64 id = std::strtoull(at, &end, 10);
 +            if (end == at) break;
-+            out[n++].tid = id;
++            slots[n++].tid = id;
 +            at = (*end == ',') ? end + 1 : nullptr;
 +        }
-+        return out;
++        return true;
 +    }();
++    (void)filled;
 +    return slots;
 +}
 +
