@@ -57,7 +57,7 @@ index 8de1819..26fd388 100644
  
      // EDEN_UP_FRITCHII_CLOCK (Fritchii ddc5e2585c, fable_answer_17): the render-frame clock's
 diff --git a/src/video_core/ahead_guard.h b/src/video_core/ahead_guard.h
-index c47cfbd..512f447 100644
+index c47cfbd..145b355 100644
 --- a/src/video_core/ahead_guard.h
 +++ b/src/video_core/ahead_guard.h
 @@ -79,6 +79,7 @@
@@ -806,12 +806,24 @@ index c47cfbd..512f447 100644
  }
  
  /// EDEN_UP_AHEAD_GUARD_HELD_AGE (GPU::GatherForApply): the guard as it is now. `serial` counts
-@@ -639,8 +912,24 @@ struct Now {
-     return Now{s.active.load(std::memory_order_relaxed), s.arm_serial, s.armed_frame};
- }
- 
--/// Whether a page of [device_addr, device_addr + size) has a copy now: a guest thread wrote it
--/// after the present of the frame in flight. Lock-free.
+@@ -636,11 +909,37 @@ struct Now {
+ [[nodiscard]] inline Now GuardNow() {
+     State& s = Get();
+     std::scoped_lock lk{s.mutex};
+-    return Now{s.active.load(std::memory_order_relaxed), s.arm_serial, s.armed_frame};
++    // 0927 keeps the frame per guard slot: the newest guard is the slot with the highest serial
++    // (with one slot, slot 0 as before; a lifted slot keeps its frame, as armed_frame did).
++    u64 frame = ~u64{0};
++    u64 newest_serial = 0;
++    for (const State::Slot& slot : s.slots) {
++        if (slot.serial > newest_serial) {
++            newest_serial = slot.serial;
++            frame = slot.frame;
++        }
++    }
++    return Now{s.active.load(std::memory_order_relaxed), s.arm_serial, frame};
++}
++
 +/// =3: what a write held now waits for (HoldWrites was true): the newest guarded frame.
 +inline u64 HoldTag() {
 +    const u64 newest = Get().newest_armed.load(std::memory_order_acquire);
@@ -826,14 +838,16 @@ index c47cfbd..512f447 100644
 +        return Mode() == 3 && s.active.load(std::memory_order_acquire);
 +    }
 +    return s.back_recording.load(std::memory_order_acquire) <= tag;
-+}
-+
+ }
+ 
+-/// Whether a page of [device_addr, device_addr + size) has a copy now: a guest thread wrote it
+-/// after the present of the frame in flight. Lock-free.
 +/// Whether a page of [device_addr, device_addr + size) has a copy now, for any frame in flight:
 +/// a guest thread wrote it after the present of a guarded frame. Lock-free.
  inline bool HasCopy(u64 device_addr, u64 size) {
      constexpr u64 limit = u64{1} << AddressBits;
      if (size == 0 || device_addr >= limit) {
-@@ -649,12 +938,13 @@ inline bool HasCopy(u64 device_addr, u64 size) {
+@@ -649,12 +948,13 @@ inline bool HasCopy(u64 device_addr, u64 size) {
      State& s = Get();
      const u64 last = ((std::min)(device_addr + size, limit) - 1) >> PageBits;
      for (u64 page = device_addr >> PageBits; page <= last; ++page) {
@@ -848,7 +862,7 @@ index c47cfbd..512f447 100644
  inline bool Guarded(u64 device_addr, u64 size) {
      constexpr u64 limit = u64{1} << AddressBits;
      if (size == 0 || device_addr >= limit) {
-@@ -663,16 +953,19 @@ inline bool Guarded(u64 device_addr, u64 size) {
+@@ -663,16 +963,19 @@ inline bool Guarded(u64 device_addr, u64 size) {
      State& s = Get();
      const u64 last = ((std::min)(device_addr + size, limit) - 1) >> PageBits;
      for (u64 page = device_addr >> PageBits; page <= last; ++page) {
@@ -873,7 +887,7 @@ index c47cfbd..512f447 100644
  template <class DeviceMemory>
  bool CopyBeforeWrite(u64 device_addr, u64 size, DeviceMemory& device_memory) {
      constexpr u64 limit = u64{1} << AddressBits;
-@@ -685,45 +978,39 @@ bool CopyBeforeWrite(u64 device_addr, u64 size, DeviceMemory& device_memory) {
+@@ -685,45 +988,39 @@ bool CopyBeforeWrite(u64 device_addr, u64 size, DeviceMemory& device_memory) {
      if (!s.active.load(std::memory_order_relaxed)) {
          return true;
      }
@@ -939,7 +953,7 @@ index c47cfbd..512f447 100644
  template <class DeviceMemory>
  void CopyOtherBeforeWrite(u64 device_addr, u64 size, DeviceMemory& device_memory) {
      constexpr u64 limit = u64{1} << AddressBits;
-@@ -732,67 +1019,54 @@ void CopyOtherBeforeWrite(u64 device_addr, u64 size, DeviceMemory& device_memory
+@@ -732,67 +1029,54 @@ void CopyOtherBeforeWrite(u64 device_addr, u64 size, DeviceMemory& device_memory
      }
      State& s = Get();
      const u64 last = ((std::min)(device_addr + size, limit) - 1) >> PageBits;
@@ -1032,7 +1046,7 @@ index c47cfbd..512f447 100644
          live(device_addr, out, size);
          return;
      }
-@@ -800,20 +1074,22 @@ void Read(u64 device_addr, u8* out, u64 size, bool upload, Live&& live) {
+@@ -800,20 +1084,22 @@ void Read(u64 device_addr, u8* out, u64 size, bool upload, Live&& live) {
      for (u64 at = device_addr; at < end;) {
          const u64 page = at >> PageBits;
          u64 piece_end = (std::min)(end, (page + 1) << PageBits);
@@ -1060,7 +1074,7 @@ index c47cfbd..512f447 100644
                  piece_end = (std::min)(end, ((piece_end >> PageBits) + 1) << PageBits);
              }
              live(at, out + (at - device_addr), piece_end - at);
-@@ -824,8 +1100,8 @@ void Read(u64 device_addr, u8* out, u64 size, bool upload, Live&& live) {
+@@ -824,8 +1110,8 @@ void Read(u64 device_addr, u8* out, u64 size, bool upload, Live&& live) {
  
  /// Copy mode: a small value the GPU thread reads from guest memory at a GPU address when it draws
  /// (a texture handle or a storage buffer's pointer in a constant buffer): from the page's copy
@@ -1071,7 +1085,7 @@ index c47cfbd..512f447 100644
  template <class T, class GpuMemory>
  [[nodiscard]] T ReadGpu(GpuMemory& gpu_memory, u64 gpu_addr) {
      if (::VideoCore::GbbAheadAudit::Any()) [[unlikely]] {
-@@ -846,29 +1122,31 @@ template <class T, class GpuMemory>
+@@ -846,29 +1132,31 @@ template <class T, class GpuMemory>
          return gpu_memory.template Read<T>(gpu_addr);
      }
      const u64 page = static_cast<u64>(*device_addr) >> PageBits;
@@ -1113,7 +1127,7 @@ index c47cfbd..512f447 100644
  template <class Write>
  void TakeRedirty(Write&& write) {
      if (!Enabled()) {
-@@ -889,29 +1167,55 @@ void TakeRedirty(Write&& write) {
+@@ -889,29 +1177,55 @@ void TakeRedirty(Write&& write) {
      }
  }
  
@@ -1179,7 +1193,7 @@ index c47cfbd..512f447 100644
                  break;
              }
              lk.unlock();
-@@ -928,8 +1232,13 @@ void HoldWriter(u64 device_addr, u64 size, size_t core, u64 thread_id, DeviceMem
+@@ -928,8 +1242,13 @@ void HoldWriter(u64 device_addr, u64 size, size_t core, u64 thread_id, DeviceMem
                  break;
              }
          }
