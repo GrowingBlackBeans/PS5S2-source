@@ -1,8 +1,8 @@
 diff --git a/src/core/hle/service/nx2_gsv.h b/src/core/hle/service/nx2_gsv.h
-index 4d66bd7f72..fc0c53488d 100644
+index 8de1819..26fd388 100644
 --- a/src/core/hle/service/nx2_gsv.h
 +++ b/src/core/hle/service/nx2_gsv.h
-@@ -2031,7 +2031,17 @@ private:
+@@ -2121,7 +2121,17 @@ private:
              // A live switch since T119 (common/live_switch.h): read at each present.
              const bool ahead_always =
                  Common::LiveSwitch::Value<Common::LiveSwitch::Id::AheadAlways>() != 0;
@@ -21,7 +21,7 @@ index 4d66bd7f72..fc0c53488d 100644
                                      m_previous_fence_id < 192 &&
                                      !system.Host1x().GetSyncpointManager().IsReadyGuest(
                                          m_previous_fence_id, m_previous_fence_value);
-@@ -2042,7 +2052,7 @@ private:
+@@ -2132,7 +2142,7 @@ private:
                  // 0918: this present runs ahead where the gpu_behind wait would have held it.
                  VideoCore::GbbAheadAudit::MarkBehind(m_presents, true);
              }
@@ -30,7 +30,7 @@ index 4d66bd7f72..fc0c53488d 100644
              if (gpu_behind || ahead_load_wait) {
                  WaitForFrame(~w[22], w[24]);
              }
-@@ -2069,7 +2079,15 @@ private:
+@@ -2159,7 +2169,15 @@ private:
              }
              VideoCommon::AheadGuard::AtPresent(m_presents, ~w[22], w[24], previous_reached,
                                                 syncpoints, system.Host1x().MemoryManager());
@@ -46,7 +46,7 @@ index 4d66bd7f72..fc0c53488d 100644
          m_previous_fence_id = ~w[22];
          m_previous_fence_value = w[24];
          const auto waited = std::chrono::steady_clock::now();
-@@ -2207,6 +2225,9 @@ private:
+@@ -2369,6 +2387,9 @@ private:
      } m_fps_window{};
      u32 m_previous_fence_id{~0U}; // none yet (WaitForFrame ignores ids >= 192)
      u32 m_previous_fence_value{};
@@ -57,10 +57,10 @@ index 4d66bd7f72..fc0c53488d 100644
  
      // EDEN_UP_FRITCHII_CLOCK (Fritchii ddc5e2585c, fable_answer_17): the render-frame clock's
 diff --git a/src/video_core/ahead_guard.h b/src/video_core/ahead_guard.h
-index 164376282b..540da90e07 100644
+index c47cfbd..512f447 100644
 --- a/src/video_core/ahead_guard.h
 +++ b/src/video_core/ahead_guard.h
-@@ -76,6 +76,7 @@
+@@ -79,6 +79,7 @@
  ///   EDEN_UP_AHEAD_GUARD_FRONT=1       the front names the constant buffer pages a frame's lists
  ///                                     bind, and the guard takes them too (for the frame after
  ///                                     a scene cut)
@@ -68,7 +68,7 @@ index 164376282b..540da90e07 100644
  /// Covered: buffer uploads, streamed uniform blocks, and the texture handles and storage buffer
  /// pointers read from constant buffers at a draw (ReadGpu). Not covered: texture data and
  /// descriptor tables the texture cache reads.
-@@ -201,6 +202,40 @@ inline u32 CopyCapacity() {
+@@ -204,6 +205,40 @@ inline u32 CopyCapacity() {
      return pages;
  }
  
@@ -109,7 +109,7 @@ index 164376282b..540da90e07 100644
  inline constexpr u64 AddressBits = 36; // the device address space
  inline constexpr u64 PageBits = 12;
  inline constexpr u64 PageSize = u64{1} << PageBits;
-@@ -210,15 +245,23 @@ inline constexpr u32 NoSlot = ~u32{0};
+@@ -213,15 +248,23 @@ inline constexpr u32 NoSlot = ~u32{0};
  struct State {
      using Clock = std::chrono::steady_clock;
      using Run = std::pair<u64, size_t>; // device address, bytes
@@ -137,7 +137,7 @@ index 164376282b..540da90e07 100644
      /// Pages the GPU thread read since the last frame end.
      std::vector<u32> current;
      struct Frame {
-@@ -228,20 +271,34 @@ struct State {
+@@ -231,20 +274,34 @@ struct State {
      std::array<Frame, 4> frames; ///< by present number & 3
      u64 last_ended{};            ///< newest present number whose frame end was noted
  
@@ -182,7 +182,7 @@ index 164376282b..540da90e07 100644
      std::atomic<bool> redirty_ready{}; ///< `redirty` is not empty
  
      // EDEN_UP_AHEAD_GUARD_FRONT (all under the mutex).
-@@ -253,7 +310,7 @@ struct State {
+@@ -256,7 +313,7 @@ struct State {
  
      // Per log window (under the mutex).
      struct Stats {
@@ -191,7 +191,7 @@ index 164376282b..540da90e07 100644
          u64 pages{}, runs{};
          long long arm_us{}, max_arm_us{}, armed_us{};
          u32 holds{};
-@@ -266,7 +323,8 @@ struct State {
+@@ -269,7 +326,8 @@ struct State {
          };
          std::array<Thread, 6> threads{}; ///< the first six guest threads that waited
          u32 other_thread_holds{};
@@ -201,7 +201,7 @@ index 164376282b..540da90e07 100644
          u64 other_copies{}, other_skipped{};
          u64 front_pages{}, front_late{};
          u32 most_copies{}, pool_full{};
-@@ -280,83 +338,31 @@ inline State& Get() {
+@@ -283,83 +341,31 @@ inline State& Get() {
      return *state;
  }
  
@@ -304,7 +304,7 @@ index 164376282b..540da90e07 100644
  inline void EndFrameLocked(State& s, u64 number) {
      if (number <= s.last_ended) {
          return;
-@@ -366,15 +372,11 @@ inline void EndFrameLocked(State& s, u64 number) {
+@@ -369,15 +375,11 @@ inline void EndFrameLocked(State& s, u64 number) {
      frame.pages.swap(s.current);
      s.current.clear();
      for (const u32 page : frame.pages) {
@@ -321,7 +321,7 @@ index 164376282b..540da90e07 100644
  /// Consecutive pages of a sorted list as device ranges.
  template <class Keep>
  void RunsOf(const std::vector<u32>& pages, std::vector<State::Run>& runs, Keep&& keep) {
-@@ -393,61 +395,199 @@ void RunsOf(const std::vector<u32>& pages, std::vector<State::Run>& runs, Keep&&
+@@ -396,61 +398,199 @@ void RunsOf(const std::vector<u32>& pages, std::vector<State::Run>& runs, Keep&&
      }
  }
  
@@ -547,7 +547,7 @@ index 164376282b..540da90e07 100644
  inline void LogWindowLocked(State& s, u64 present_number) {
      State::Stats& st = s.stats;
      if (++st.presents < 300) {
-@@ -459,12 +599,12 @@ inline void LogWindowLocked(State& s, u64 present_number) {
+@@ -462,12 +602,12 @@ inline void LogWindowLocked(State& s, u64 present_number) {
               "EDEN_UP_AHEAD_GUARD: last 300 presents (to #{}): armed {} ({} while one was still "
               "armed), {} pages in {} runs each, arming {} us (max {}), armed {} us each; {} "
               "writes waited, {} us each (max {}), by core {}/{}/{}/{}/{}/{}/other {}; lifted "
@@ -562,7 +562,7 @@ index 164376282b..540da90e07 100644
      if (st.holds != 0) {
          LOG_INFO(HW_GPU,
                   "EDEN_UP_AHEAD_GUARD: guest threads that waited (id: writes, ms in all): {}: {}, "
-@@ -483,33 +623,136 @@ inline void LogWindowLocked(State& s, u64 present_number) {
+@@ -486,33 +626,136 @@ inline void LogWindowLocked(State& s, u64 present_number) {
                   "{} of {}), the pool was full {} times; {} GPU thread reads took {} KiB from "
                   "copies, and {} handle or pointer reads; of {} pages first read with a guard "
                   "up, {} were not in it; {} pages outside the guard copied before a write ({} "
@@ -706,7 +706,7 @@ index 164376282b..540da90e07 100644
  /// From nx2:vi2 PresentClientBuffer after its waits, before the reply. `previous_reached`: the
  /// previous present's fence is known to be reached.
  template <class DeviceMemory, class Syncpoints>
-@@ -522,17 +765,32 @@ void AtPresent(u64 number, u32 fence_id, u32 fence_value, bool previous_reached,
+@@ -525,17 +768,32 @@ void AtPresent(u64 number, u32 fence_id, u32 fence_value, bool previous_reached,
          if (previous_reached && number != 0) {
              // Its fence action may still be queued behind this thread's own wake.
              Detail::EndFrameLocked(s, number - 1);
@@ -744,7 +744,7 @@ index 164376282b..540da90e07 100644
                  pages.assign(s.current.begin(), s.current.end());
                  // EDEN_UP_AHEAD_GUARD_FRONT: what the front has parsed of this frame's binds.
                  pages.insert(pages.end(), s.front_pages.begin(), s.front_pages.end());
-@@ -566,16 +824,22 @@ void AtPresent(u64 number, u32 fence_id, u32 fence_value, bool previous_reached,
+@@ -569,16 +827,22 @@ void AtPresent(u64 number, u32 fence_id, u32 fence_value, bool previous_reached,
                      std::vector<State::Run> runs;
                      Detail::RunsOf(pages, runs, [](u32) { return true; });
                      for (const u32 page : pages) {
@@ -774,7 +774,7 @@ index 164376282b..540da90e07 100644
                                                   .count();
                      ++s.stats.arms;
                      s.stats.pages += pages.size();
-@@ -589,7 +853,7 @@ void AtPresent(u64 number, u32 fence_id, u32 fence_value, bool previous_reached,
+@@ -592,7 +856,7 @@ void AtPresent(u64 number, u32 fence_id, u32 fence_value, bool previous_reached,
          // frame's lists are submitted after this present returns.
          if (!s.front_pages.empty()) {
              for (const u32 page : s.front_pages) {
@@ -783,7 +783,7 @@ index 164376282b..540da90e07 100644
              }
              s.front_pages.clear();
          }
-@@ -614,14 +878,39 @@ inline bool Active() {
+@@ -617,10 +881,19 @@ inline bool Active() {
      return Enabled() && Get().active.load(std::memory_order_acquire);
  }
  
@@ -803,8 +803,15 @@ index 164376282b..540da90e07 100644
 +    }
 +    const u64 newest = s.newest_armed.load(std::memory_order_acquire);
 +    return newest != 0 && newest > s.back_recording.load(std::memory_order_acquire);
-+}
-+
+ }
+ 
+ /// EDEN_UP_AHEAD_GUARD_HELD_AGE (GPU::GatherForApply): the guard as it is now. `serial` counts
+@@ -639,8 +912,24 @@ struct Now {
+     return Now{s.active.load(std::memory_order_relaxed), s.arm_serial, s.armed_frame};
+ }
+ 
+-/// Whether a page of [device_addr, device_addr + size) has a copy now: a guest thread wrote it
+-/// after the present of the frame in flight. Lock-free.
 +/// =3: what a write held now waits for (HoldWrites was true): the newest guarded frame.
 +inline u64 HoldTag() {
 +    const u64 newest = Get().newest_armed.load(std::memory_order_acquire);
@@ -819,16 +826,14 @@ index 164376282b..540da90e07 100644
 +        return Mode() == 3 && s.active.load(std::memory_order_acquire);
 +    }
 +    return s.back_recording.load(std::memory_order_acquire) <= tag;
- }
- 
--/// Whether a page of [device_addr, device_addr + size) has a copy now: a guest thread wrote it
--/// after the present of the frame in flight. Lock-free.
++}
++
 +/// Whether a page of [device_addr, device_addr + size) has a copy now, for any frame in flight:
 +/// a guest thread wrote it after the present of a guarded frame. Lock-free.
  inline bool HasCopy(u64 device_addr, u64 size) {
      constexpr u64 limit = u64{1} << AddressBits;
      if (size == 0 || device_addr >= limit) {
-@@ -630,12 +919,13 @@ inline bool HasCopy(u64 device_addr, u64 size) {
+@@ -649,12 +938,13 @@ inline bool HasCopy(u64 device_addr, u64 size) {
      State& s = Get();
      const u64 last = ((std::min)(device_addr + size, limit) - 1) >> PageBits;
      for (u64 page = device_addr >> PageBits; page <= last; ++page) {
@@ -843,7 +848,7 @@ index 164376282b..540da90e07 100644
  inline bool Guarded(u64 device_addr, u64 size) {
      constexpr u64 limit = u64{1} << AddressBits;
      if (size == 0 || device_addr >= limit) {
-@@ -644,16 +934,19 @@ inline bool Guarded(u64 device_addr, u64 size) {
+@@ -663,16 +953,19 @@ inline bool Guarded(u64 device_addr, u64 size) {
      State& s = Get();
      const u64 last = ((std::min)(device_addr + size, limit) - 1) >> PageBits;
      for (u64 page = device_addr >> PageBits; page <= last; ++page) {
@@ -868,7 +873,7 @@ index 164376282b..540da90e07 100644
  template <class DeviceMemory>
  bool CopyBeforeWrite(u64 device_addr, u64 size, DeviceMemory& device_memory) {
      constexpr u64 limit = u64{1} << AddressBits;
-@@ -666,45 +959,39 @@ bool CopyBeforeWrite(u64 device_addr, u64 size, DeviceMemory& device_memory) {
+@@ -685,45 +978,39 @@ bool CopyBeforeWrite(u64 device_addr, u64 size, DeviceMemory& device_memory) {
      if (!s.active.load(std::memory_order_relaxed)) {
          return true;
      }
@@ -934,7 +939,7 @@ index 164376282b..540da90e07 100644
  template <class DeviceMemory>
  void CopyOtherBeforeWrite(u64 device_addr, u64 size, DeviceMemory& device_memory) {
      constexpr u64 limit = u64{1} << AddressBits;
-@@ -713,67 +1000,54 @@ void CopyOtherBeforeWrite(u64 device_addr, u64 size, DeviceMemory& device_memory
+@@ -732,67 +1019,54 @@ void CopyOtherBeforeWrite(u64 device_addr, u64 size, DeviceMemory& device_memory
      }
      State& s = Get();
      const u64 last = ((std::min)(device_addr + size, limit) - 1) >> PageBits;
@@ -1027,7 +1032,7 @@ index 164376282b..540da90e07 100644
          live(device_addr, out, size);
          return;
      }
-@@ -781,20 +1055,22 @@ void Read(u64 device_addr, u8* out, u64 size, bool upload, Live&& live) {
+@@ -800,20 +1074,22 @@ void Read(u64 device_addr, u8* out, u64 size, bool upload, Live&& live) {
      for (u64 at = device_addr; at < end;) {
          const u64 page = at >> PageBits;
          u64 piece_end = (std::min)(end, (page + 1) << PageBits);
@@ -1055,7 +1060,7 @@ index 164376282b..540da90e07 100644
                  piece_end = (std::min)(end, ((piece_end >> PageBits) + 1) << PageBits);
              }
              live(at, out + (at - device_addr), piece_end - at);
-@@ -805,8 +1081,8 @@ void Read(u64 device_addr, u8* out, u64 size, bool upload, Live&& live) {
+@@ -824,8 +1100,8 @@ void Read(u64 device_addr, u8* out, u64 size, bool upload, Live&& live) {
  
  /// Copy mode: a small value the GPU thread reads from guest memory at a GPU address when it draws
  /// (a texture handle or a storage buffer's pointer in a constant buffer): from the page's copy
@@ -1066,7 +1071,7 @@ index 164376282b..540da90e07 100644
  template <class T, class GpuMemory>
  [[nodiscard]] T ReadGpu(GpuMemory& gpu_memory, u64 gpu_addr) {
      if (::VideoCore::GbbAheadAudit::Any()) [[unlikely]] {
-@@ -827,29 +1103,31 @@ template <class T, class GpuMemory>
+@@ -846,29 +1122,31 @@ template <class T, class GpuMemory>
          return gpu_memory.template Read<T>(gpu_addr);
      }
      const u64 page = static_cast<u64>(*device_addr) >> PageBits;
@@ -1108,7 +1113,7 @@ index 164376282b..540da90e07 100644
  template <class Write>
  void TakeRedirty(Write&& write) {
      if (!Enabled()) {
-@@ -870,29 +1148,55 @@ void TakeRedirty(Write&& write) {
+@@ -889,29 +1167,55 @@ void TakeRedirty(Write&& write) {
      }
  }
  
@@ -1174,7 +1179,7 @@ index 164376282b..540da90e07 100644
                  break;
              }
              lk.unlock();
-@@ -909,8 +1213,13 @@ void HoldWriter(u64 device_addr, u64 size, size_t core, u64 thread_id, DeviceMem
+@@ -928,8 +1232,13 @@ void HoldWriter(u64 device_addr, u64 size, size_t core, u64 thread_id, DeviceMem
                  break;
              }
          }
@@ -1191,81 +1196,70 @@ index 164376282b..540da90e07 100644
              ++s.stats.gave_up;
              s.stats.gave_up_gpu += gave_up == 2 ? 1 : 0;
 diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
-index 2867081f94..4bb3f16026 100644
+index 819ccca..c3ad120 100644
 --- a/src/video_core/gpu.cpp
 +++ b/src/video_core/gpu.cpp
-@@ -194,6 +194,9 @@ struct GPU::Impl {
-     ///      page the frame in flight reads: it is kept (in ForEachPendingCpuWrite's view, and out
-     ///      of the GPU-written ranges at once, so no download lands over it) and applied by the
-     ///      first gather after the guard is lifted. Every other write is applied as before.
-+    ///      EDEN_UP_AHEAD_GUARD_SLOTS=2: a kept write waits only until the back has passed the
-+    ///      newest frame guarded when it was kept (AheadGuard::StillHeld), since with two frames
-+    ///      in flight a guard may be up at every gather.
-     void GatherForApply(std::function<void(PAddr, size_t)>& callback_writes) {
-         if (!VideoCommon::AheadGuard::Enabled()) [[likely]] {
-             system.GatherGPUDirtyMemory(callback_writes);
-@@ -204,15 +207,23 @@ struct GPU::Impl {
+@@ -218,6 +218,53 @@ struct GPU::Impl {
              callback_writes(address, size);
          }
          ahead_gathered_writes.clear();
--        if (!VideoCommon::AheadGuard::HoldWrites()) {
--            for (const auto& [address, size] : ahead_held_writes) {
--                callback_writes(address, size);
-+        std::erase_if(ahead_held_writes, [&](const AheadHeldWrite& held) {
-+            if (VideoCommon::AheadGuard::StillHeld(held.frame)) {
-+                return false;
-             }
--            ahead_held_writes.clear();
-+            callback_writes(held.address, held.size);
-+            return true;
-+        });
-+        if (!VideoCommon::AheadGuard::HoldWrites()) {
-             system.GatherGPUDirtyMemory(callback_writes);
-             VideoCommon::AheadGuard::TakeRedirty(callback_writes);
-             return;
-         }
-+        if (VideoCommon::AheadGuard::SlotCount() == 2) {
++        if (VideoCommon::AheadGuard::SlotCount() == 2) [[unlikely]] {
++            // waveydude 0927, EDEN_UP_AHEAD_GUARD_SLOTS=2: with two frames in flight a guard may
++            // be up at every gather, so a kept write waits only until the back has passed the
++            // newest frame guarded when it was kept (AheadGuard::StillHeld). The frame of each
++            // held write is in ahead_held_frames, beside ahead_held_writes. EDEN_UP_AHEAD_GUARD_
++            // HELD_AGE (0569) is the one-slot path below and does not run here.
++            size_t keep_at = 0;
++            for (size_t i = 0; i < ahead_held_writes.size(); ++i) {
++                const u64 frame_of = i < ahead_held_frames.size() ? ahead_held_frames[i] : 0;
++                if (VideoCommon::AheadGuard::StillHeld(frame_of)) {
++                    ahead_held_writes[keep_at] = ahead_held_writes[i];
++                    if (keep_at >= ahead_held_frames.size()) {
++                        ahead_held_frames.resize(keep_at + 1);
++                    }
++                    ahead_held_frames[keep_at] = frame_of;
++                    ++keep_at;
++                } else {
++                    callback_writes(ahead_held_writes[i].first, ahead_held_writes[i].second);
++                }
++            }
++            ahead_held_writes.resize(keep_at);
++            ahead_held_frames.resize(keep_at);
++            ahead_held_tags.clear();
++            if (!VideoCommon::AheadGuard::HoldWrites()) {
++                system.GatherGPUDirtyMemory(callback_writes);
++                VideoCommon::AheadGuard::TakeRedirty(callback_writes);
++                return;
++            }
 +            // A frame the back has passed while the newer one is still guarded.
 +            VideoCommon::AheadGuard::TakeRedirty(callback_writes);
-+        }
-+        const u64 frame = VideoCommon::AheadGuard::HoldTag();
-         std::vector<std::pair<DAddr, u64>> kept;
-         std::function<void(PAddr, size_t)> split([&](PAddr address, size_t size) {
-             if (VideoCommon::AheadGuard::HasCopy(address, size)) {
-@@ -224,7 +235,9 @@ struct GPU::Impl {
-         system.GatherGPUDirtyMemory(split);
-         if (!kept.empty()) {
-             renderer->ReadRasterizer()->ClaimCpuWrites(kept);
--            ahead_held_writes.insert(ahead_held_writes.end(), kept.begin(), kept.end());
-+            for (const auto& [address, size] : kept) {
-+                ahead_held_writes.push_back({address, size, frame});
++            const u64 frame = VideoCommon::AheadGuard::HoldTag();
++            std::vector<std::pair<DAddr, u64>> kept;
++            std::function<void(PAddr, size_t)> split([&](PAddr address, size_t size) {
++                if (VideoCommon::AheadGuard::HasCopy(address, size)) {
++                    kept.emplace_back(address, size);
++                } else {
++                    callback_writes(address, size);
++                }
++            });
++            system.GatherGPUDirtyMemory(split);
++            if (!kept.empty()) {
++                renderer->ReadRasterizer()->ClaimCpuWrites(kept);
++                ahead_held_writes.insert(ahead_held_writes.end(), kept.begin(), kept.end());
++                ahead_held_frames.insert(ahead_held_frames.end(), kept.size(), frame);
 +            }
-         }
-     }
- 
-@@ -326,8 +339,8 @@ struct GPU::Impl {
-             for (const auto& [address, size] : ahead_gathered_writes) {
-                 callback(address, size);
-             }
--            for (const auto& [address, size] : ahead_held_writes) {
--                callback(address, size);
-+            for (const AheadHeldWrite& held : ahead_held_writes) {
-+                callback(held.address, held.size);
-             }
-         }
-         // EDEN_UP_L1028_ASYNC_READBACK or EDEN_UP_FRITCHII_DOWNLOAD_LANDING: the gathered writes
-@@ -713,7 +726,13 @@ struct GPU::Impl {
-     /// next GatherAndApply, and those kept until a guard is lifted; the mutex also keeps the two
++            return;
++        }
+         if (!VideoCommon::AheadGuard::HoldWrites()) {
+             if (!ahead_held_writes.empty() &&
+                 (Common::LiveSwitch::Peek<Common::LiveSwitch::Id::AheadGuardHeldAge>() != 0 ||
+@@ -1034,6 +1081,9 @@ struct GPU::Impl {
      /// gathers apart.
      std::vector<std::pair<DAddr, u64>> ahead_gathered_writes;
--    std::vector<std::pair<DAddr, u64>> ahead_held_writes;
-+    /// EDEN_UP_AHEAD_GUARD=3: a write kept while a guard is up, and the newest guarded frame then.
-+    struct AheadHeldWrite {
-+        DAddr address;
-+        u64 size;
-+        u64 frame;
-+    };
-+    std::vector<AheadHeldWrite> ahead_held_writes;
+     std::vector<std::pair<DAddr, u64>> ahead_held_writes;
++    /// waveydude 0927, EDEN_UP_AHEAD_GUARD_SLOTS=2 only: the newest guarded frame when each held
++    /// write was kept (same order as ahead_held_writes); empty with one slot.
++    std::vector<u64> ahead_held_frames;
      std::mutex ahead_gather_mutex;
- 
-     const bool is_async;
+     /// EDEN_UP_AHEAD_GUARD_HELD_AGE(_VERIFY), under ahead_gather_mutex (the gathering thread:
+     /// GPUBack, GPUFencingThread or a sync operation's): one tag per held write, in its order,
