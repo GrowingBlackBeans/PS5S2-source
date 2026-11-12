@@ -1,9 +1,5 @@
-From: GrowingBlackBeans <gbb@local>
-Subject: [PATCH] EDEN_GBB_DUMP_GUEST=<off>:<size>[,...]: write module main guest bytes at those offsets to logs once, 15 s in
-
----
 diff --git a/src/core/core.cpp b/src/core/core.cpp
-index 2c82d3279a..f0ab02ca37 100644
+index 2c82d32..dbed283 100644
 --- a/src/core/core.cpp
 +++ b/src/core/core.cpp
 @@ -2,6 +2,7 @@
@@ -63,7 +59,7 @@ index 2c82d3279a..f0ab02ca37 100644
                      if (const std::string stopped = VideoCommon::Nx2Profile::StoppedPlaces();
                          !stopped.empty()) {
 diff --git a/src/core/loader/nso.cpp b/src/core/loader/nso.cpp
-index 566683ad72..20639619d3 100644
+index 566683a..2063961 100644
 --- a/src/core/loader/nso.cpp
 +++ b/src/core/loader/nso.cpp
 @@ -6,6 +6,7 @@

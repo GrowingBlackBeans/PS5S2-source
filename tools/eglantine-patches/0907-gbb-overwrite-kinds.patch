@@ -1,8 +1,8 @@
 diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
-index 21aeb11702..8662377f2f 100644
+index de7be13..da8db49 100644
 --- a/src/video_core/buffer_cache/buffer_cache.h
 +++ b/src/video_core/buffer_cache/buffer_cache.h
-@@ -2285,17 +2285,25 @@ void BufferCache<P>::OverwriteCloseWindow(u64 present_number) {
+@@ -2321,17 +2321,25 @@ void BufferCache<P>::OverwriteCloseWindow(u64 present_number) {
                                  .count();
          LOG_INFO(HW_GPU,
                   "OverwriteCheck present #{} wall {}: ahead writes {} ({} B), ahead reads {} ({} "
@@ -32,16 +32,16 @@ index 21aeb11702..8662377f2f 100644
          const u64 lines = summary.lines;
          summary = {};
          summary.start = now;
-@@ -3129,7 +3137,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32
-         || (has_host_buffer && size <= channel_state->uniform_buffer_skip_cache_size
-             && !memory_tracker.IsRegionGpuModified(device_addr, size));
+@@ -3200,7 +3208,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32
+         ++(use_fast_buffer ? nx2_ubo_trim_stats.stream_binds : nx2_ubo_trim_stats.classic_binds);
+     }
      if (use_fast_buffer) {
 -        OverwriteNoteRead(device_addr, size);
 +        OverwriteNoteRead(device_addr, size, 0);
          if constexpr (IS_OPENGL) {
              if (runtime.HasFastBufferSubData()) {
                  // Fast path for Nvidia
-@@ -3853,7 +3861,7 @@ void BufferCache<P>::BindHostComputeUniformBuffers() {
+@@ -4028,7 +4036,7 @@ void BufferCache<P>::BindHostComputeUniformBuffers() {
               !memory_tracker.IsRegionGpuModified(binding.device_addr, size));
          if constexpr (!IS_OPENGL) {
              if (use_fast_buffer) {
@@ -51,10 +51,10 @@ index 21aeb11702..8662377f2f 100644
                      runtime.BindMappedUniformBuffer(0, binding_index, size);
                  ReadGuestForBuffer(binding.device_addr, span.data(), size, false);
 diff --git a/src/video_core/buffer_cache/buffer_cache_base.h b/src/video_core/buffer_cache/buffer_cache_base.h
-index 66c0244508..99b764d6ba 100644
+index 30842ca..56afa23 100644
 --- a/src/video_core/buffer_cache/buffer_cache_base.h
 +++ b/src/video_core/buffer_cache/buffer_cache_base.h
-@@ -1168,7 +1168,9 @@ private:
+@@ -1212,7 +1212,9 @@ private:
          }
          device_memory.ReadBlockUnsafe(device_addr, out, size);
      }
@@ -65,7 +65,7 @@ index 66c0244508..99b764d6ba 100644
          // EDEN_UP_AHEAD_GUARD (ahead_guard.h): the pages a frame reads are guarded from guest
          // writes while the next such frame is in flight.
          if (VideoCommon::AheadGuard::Enabled()) [[unlikely]] {
-@@ -1187,7 +1189,16 @@ private:
+@@ -1231,7 +1233,16 @@ private:
          }
          ++overwrite_counts.ahead_reads;
          overwrite_counts.ahead_read_bytes += bytes;
@@ -82,7 +82,7 @@ index 66c0244508..99b764d6ba 100644
      struct OverwriteCounts {
          u64 ahead_writes{};
          u64 ahead_write_bytes{};
-@@ -1197,6 +1208,9 @@ private:
+@@ -1241,6 +1252,9 @@ private:
          u64 early_writes{};
          u64 early_write_bytes{};
          DAddr first_early_write{};

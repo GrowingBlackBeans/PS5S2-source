@@ -1,5 +1,5 @@
 diff --git a/src/video_core/gpu_split.cpp b/src/video_core/gpu_split.cpp
-index 6418f53e26..bb4ed55cb3 100644
+index 291b2fc..854321c 100644
 --- a/src/video_core/gpu_split.cpp
 +++ b/src/video_core/gpu_split.cpp
 @@ -2,6 +2,12 @@
@@ -181,7 +181,7 @@ index 6418f53e26..bb4ed55cb3 100644
  namespace VideoCommon {
  
  namespace {
-@@ -1035,11 +1200,24 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
+@@ -1051,11 +1216,24 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
      const bool feed_on = feed;
      const bool counting = g_l949_counting;
      u64 read_position = 0;
@@ -206,7 +206,7 @@ index 6418f53e26..bb4ed55cb3 100644
              const BackIdleClock idle_clock{back_idle_ns};
              if (feed_on) {
                  // EDEN_UP_SHIP2_FEED: the front publishes what it holds after a few more words.
-@@ -1067,7 +1245,14 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
+@@ -1083,7 +1261,14 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                          back_going_quiet = true;
                          {
                              const SubmitStats::HookScope stats_hook{SubmitStats::Hook::OwnIdle};
@@ -221,7 +221,7 @@ index 6418f53e26..bb4ed55cb3 100644
                          }
                          back_going_quiet = false;
                          if (counting) [[unlikely]] {
-@@ -1113,8 +1298,15 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
+@@ -1129,8 +1314,15 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                      back_entry_call.store(ring[index + 1], std::memory_order_relaxed);
                  }
              }
@@ -237,7 +237,7 @@ index 6418f53e26..bb4ed55cb3 100644
              read_position += size != 0 ? size : RingWords - index;
              if (hook_requested.load(std::memory_order_relaxed) &&
                  idle_hook != nullptr) [[unlikely]] {
-@@ -1122,7 +1314,12 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
+@@ -1138,7 +1330,12 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                  const SubmitStats::HookScope stats_hook{SubmitStats::Enabled()
                                                              ? SubmitStats::TakeRequestedHook()
                                                              : SubmitStats::Hook::Other};

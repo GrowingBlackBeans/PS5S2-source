@@ -1,5 +1,5 @@
 diff --git a/src/core/arm/dynarmic/arm_dynarmic_64.cpp b/src/core/arm/dynarmic/arm_dynarmic_64.cpp
-index 5461067697..7cbe7e4335 100644
+index 5461067..7cbe7e4 100644
 --- a/src/core/arm/dynarmic/arm_dynarmic_64.cpp
 +++ b/src/core/arm/dynarmic/arm_dynarmic_64.cpp
 @@ -12,6 +12,7 @@
@@ -53,7 +53,7 @@ index 5461067697..7cbe7e4335 100644
 +}
 diff --git a/src/core/gbb_cost.h b/src/core/gbb_cost.h
 new file mode 100644
-index 0000000000..c78a04a831
+index 0000000..c78a04a
 --- /dev/null
 +++ b/src/core/gbb_cost.h
 @@ -0,0 +1,96 @@
@@ -154,7 +154,7 @@ index 0000000000..c78a04a831
 +
 +} // namespace Core::GbbCost
 diff --git a/src/core/hle/kernel/physical_core.cpp b/src/core/hle/kernel/physical_core.cpp
-index feb8f2e794..f63cfffe7d 100644
+index feb8f2e..f63cfff 100644
 --- a/src/core/hle/kernel/physical_core.cpp
 +++ b/src/core/hle/kernel/physical_core.cpp
 @@ -7,6 +7,7 @@
@@ -174,7 +174,7 @@ index feb8f2e794..f63cfffe7d 100644
  
          // Acquire the lock on the thread parameters.
 diff --git a/src/core/hle/kernel/svc.cpp b/src/core/hle/kernel/svc.cpp
-index c89dd757ac..97579d89c3 100644
+index c89dd75..97579d8 100644
 --- a/src/core/hle/kernel/svc.cpp
 +++ b/src/core/hle/kernel/svc.cpp
 @@ -8,12 +8,14 @@
@@ -237,7 +237,7 @@ index c89dd757ac..97579d89c3 100644
  } // namespace
  void Call(Core::System& system, u32 imm) {
 diff --git a/src/core/memory.cpp b/src/core/memory.cpp
-index c300aeaa10..65574f6485 100644
+index 7fe1eba..e8fa84d 100644
 --- a/src/core/memory.cpp
 +++ b/src/core/memory.cpp
 @@ -18,6 +18,7 @@
@@ -248,7 +248,7 @@ index c300aeaa10..65574f6485 100644
  #include "common/assert.h"
  #include "common/atomic_ops.h"
  #include "common/common_types.h"
-@@ -839,6 +840,8 @@ struct Memory::Impl {
+@@ -845,6 +846,8 @@ struct Memory::Impl {
      }
  
      void HandleRasterizerDownload(VAddr v_address, size_t size) {
@@ -257,7 +257,7 @@ index c300aeaa10..65574f6485 100644
          const auto* p = GetPointerImpl(
              v_address, []() {}, []() {});
          if (!gpu_device_memory) [[unlikely]] {
-@@ -900,6 +903,8 @@ struct Memory::Impl {
+@@ -906,6 +909,8 @@ struct Memory::Impl {
      }
  
      void HandleRasterizerWrite(VAddr v_address, size_t size) {
@@ -267,7 +267,7 @@ index c300aeaa10..65574f6485 100644
              v_address, []() {}, []() {});
          constexpr size_t sys_core = Core::Hardware::NUM_CPU_CORES - 1;
 diff --git a/src/dynarmic/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/src/dynarmic/backend/x64/a64_interface.cpp
-index bb072129e7..05964f0017 100644
+index bb07212..05964f0 100644
 --- a/src/dynarmic/src/dynarmic/backend/x64/a64_interface.cpp
 +++ b/src/dynarmic/src/dynarmic/backend/x64/a64_interface.cpp
 @@ -27,6 +27,10 @@
@@ -297,18 +297,18 @@ index bb072129e7..05964f0017 100644
          // LocationDescriptor ctor() does important ops (like tflags) do not skip
          auto const arch_descriptor = A64::LocationDescriptor{descriptor};
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 056560f7a6..5e41b285df 100644
+index 85b401e..1a0bc06 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -4,6 +4,7 @@
- // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
+@@ -5,6 +5,7 @@
  // SPDX-License-Identifier: GPL-2.0-or-later
  
+ #include "common/live_switch.h"
 +#include "core/gbb_cost.h"
  #include "common/pe_switch.h"
+ #include "video_core/report_no_alloc.h"
  #include "video_core/image_pages.h"
- #include "video_core/astc_policy.h"
-@@ -2574,7 +2575,11 @@ bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
+@@ -2686,7 +2687,11 @@ bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
      static const bool held_vs_download = Common::PeSwitch("EDEN_UP_HELD_VS_DOWNLOAD");
      bool held = false;
      {

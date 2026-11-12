@@ -1,8 +1,8 @@
 diff --git a/src/core/hle/service/nx2_gsv.h b/src/core/hle/service/nx2_gsv.h
-index fe2cd3779a..39e527596f 100644
+index c790cc1..c6082e4 100644
 --- a/src/core/hle/service/nx2_gsv.h
 +++ b/src/core/hle/service/nx2_gsv.h
-@@ -37,6 +37,7 @@
+@@ -40,6 +40,7 @@
  #include "core/device_memory.h"
  #include "video_core/rasterizer_interface.h"
  #include "video_core/readback_wait.h"
@@ -10,7 +10,7 @@ index fe2cd3779a..39e527596f 100644
  #include "video_core/renderer_base.h"
  #include "core/frontend/framebuffer_layout.h"
  #include "core/perf_stats.h"
-@@ -1999,6 +2000,7 @@ private:
+@@ -2089,6 +2090,7 @@ private:
              VideoCore::Readback::g_present_fence.store((u64{~w[22]} << 32) | u64{w[24]},
                                                         std::memory_order_release);
              VideoCore::Readback::g_present_number.store(m_presents, std::memory_order_release);
@@ -18,7 +18,7 @@ index fe2cd3779a..39e527596f 100644
          }
          const auto entered = std::chrono::steady_clock::now();
          if (front_wait) [[unlikely]] {
-@@ -2032,6 +2034,13 @@ private:
+@@ -2122,6 +2124,13 @@ private:
                                      m_previous_fence_id < 192 &&
                                      !system.Host1x().GetSyncpointManager().IsReadyGuest(
                                          m_previous_fence_id, m_previous_fence_value);
@@ -33,7 +33,7 @@ index fe2cd3779a..39e527596f 100644
              if (gpu_behind || ahead_load_wait) {
                  WaitForFrame(~w[22], w[24]);
 diff --git a/src/video_core/ahead_guard.h b/src/video_core/ahead_guard.h
-index fd404d90eb..164376282b 100644
+index 35745fd..c47cfbd 100644
 --- a/src/video_core/ahead_guard.h
 +++ b/src/video_core/ahead_guard.h
 @@ -17,6 +17,7 @@
@@ -44,7 +44,7 @@ index fd404d90eb..164376282b 100644
  
  /// EDEN_UP_AHEAD_GUARD=1 or 2: keeps a frame still in flight from being drawn with buffer bytes
  /// the game has already rewritten, when a present returns before that frame's fence
-@@ -808,6 +809,12 @@ void Read(u64 device_addr, u8* out, u64 size, bool upload, Live&& live) {
+@@ -827,6 +828,12 @@ void Read(u64 device_addr, u8* out, u64 size, bool upload, Live&& live) {
  /// has no device address, is read as before.
  template <class T, class GpuMemory>
  [[nodiscard]] T ReadGpu(GpuMemory& gpu_memory, u64 gpu_addr) {
@@ -58,18 +58,18 @@ index fd404d90eb..164376282b 100644
          return gpu_memory.template Read<T>(gpu_addr);
      }
 diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
-index 87f213df0e..5967ae5c41 100644
+index c64c088..78267d9 100644
 --- a/src/video_core/buffer_cache/buffer_cache.h
 +++ b/src/video_core/buffer_cache/buffer_cache.h
-@@ -9,6 +9,7 @@
- #include "common/cityhash.h"
+@@ -10,6 +10,7 @@
+ #include "common/live_switch.h"
  #include "common/pe_switch.h"
  #include "video_core/readback_wait.h"
 +#include "video_core/gbb_ahead_audit.h"
  #include <algorithm>
  #include <cstdio>
  #include <cstdlib>
-@@ -2247,6 +2248,7 @@ void BufferCache<P>::OverwriteNoteCpuWrites(std::span<const std::pair<DAddr, u64
+@@ -2283,6 +2284,7 @@ void BufferCache<P>::OverwriteNoteCpuWrites(std::span<const std::pair<DAddr, u64
              overwrite_counts.early_write_bytes += size;
          }
          if (ahead) {
@@ -77,7 +77,7 @@ index 87f213df0e..5967ae5c41 100644
              overwrite_ahead_ranges.Add(device_addr, size);
              overwrite_ahead_active = true;
              ++overwrite_counts.ahead_writes;
-@@ -2257,6 +2259,7 @@ void BufferCache<P>::OverwriteNoteCpuWrites(std::span<const std::pair<DAddr, u64
+@@ -2293,6 +2295,7 @@ void BufferCache<P>::OverwriteNoteCpuWrites(std::span<const std::pair<DAddr, u64
  
  template <class P>
  void BufferCache<P>::OverwriteClearAhead() {
@@ -85,7 +85,7 @@ index 87f213df0e..5967ae5c41 100644
      overwrite_ahead_ranges.Clear();
      overwrite_ahead_active = false;
  }
-@@ -2265,6 +2268,12 @@ template <class P>
+@@ -2301,6 +2304,12 @@ template <class P>
  void BufferCache<P>::OverwriteCloseWindow(u64 present_number) {
      const OverwriteCounts counts = overwrite_counts;
      overwrite_counts = {};
@@ -100,7 +100,7 @@ index 87f213df0e..5967ae5c41 100644
      if (summary.frames == 0 && summary.start == std::chrono::steady_clock::time_point{}) {
 diff --git a/src/video_core/gbb_ahead_audit.h b/src/video_core/gbb_ahead_audit.h
 new file mode 100644
-index 0000000000..c7bc687d3f
+index 0000000..c7bc687
 --- /dev/null
 +++ b/src/video_core/gbb_ahead_audit.h
 @@ -0,0 +1,226 @@
@@ -331,10 +331,10 @@ index 0000000000..c7bc687d3f
 +
 +} // namespace VideoCore::GbbAheadAudit
 diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
-index b5781fcb0f..cefc8963a6 100644
+index f1c192b..0651683 100644
 --- a/src/video_core/gpu.cpp
 +++ b/src/video_core/gpu.cpp
-@@ -43,6 +43,7 @@
+@@ -50,6 +50,7 @@
  #include "video_core/gpu_thread.h"
  #include "video_core/host1x/host1x.h"
  #include "video_core/host1x/syncpoint_manager.h"
@@ -342,10 +342,10 @@ index b5781fcb0f..cefc8963a6 100644
  #include "video_core/memory_manager.h"
  #include "video_core/nx2.h"
  #include "video_core/nx2_async_readback.h"
-@@ -483,6 +484,17 @@ struct GPU::Impl {
-     }
- 
-     VideoCore::RasterizerDownloadArea OnCPURead(DAddr addr, u64 size) {
+@@ -637,6 +638,17 @@ struct GPU::Impl {
+         // bool cached at start, per area lookup (not per read, not per draw).
+         const bool early_read_trace = VideoCommon::EarlyReadTrace::Enabled();
+         const u64 lookup_start = early_read_trace ? VideoCommon::EarlyReadTrace::NowUs() : 0;
 +        if (VideoCore::GbbAheadAudit::On()) [[unlikely]] {
 +            // 0918: the game reads GPU-written memory while the frame it presented last may
 +            // still be on the GPU (with frame-ahead that frame can write these bytes still).
@@ -359,9 +359,9 @@ index b5781fcb0f..cefc8963a6 100644
 +        }
          auto raster_area = renderer->ReadRasterizer()->GetFlushArea(addr, size);
          if (raster_area.preemtive) {
-             return raster_area;
+             // EDEN_UP_AHEAD_READ_SYNC (video_core/ahead_read_sync.h), live: a fence-downloaded
 diff --git a/src/video_core/texture_cache/descriptor_table.h b/src/video_core/texture_cache/descriptor_table.h
-index 88c1716314..5c71c39f85 100644
+index 88c1716..5c71c39 100644
 --- a/src/video_core/texture_cache/descriptor_table.h
 +++ b/src/video_core/texture_cache/descriptor_table.h
 @@ -22,6 +22,7 @@
@@ -386,18 +386,18 @@ index 88c1716314..5c71c39f85 100644
              descriptors[index] = result.first;
          }
 diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
-index 2ed7545d1d..a2c1588f7d 100644
+index 57a27d0..81710f8 100644
 --- a/src/video_core/texture_cache/texture_cache.h
 +++ b/src/video_core/texture_cache/texture_cache.h
-@@ -9,6 +9,7 @@
- #include "common/pe_switch.h"
+@@ -11,6 +11,7 @@
+ #include "common/live_switch.h"
  #include "video_core/image_pages.h"
  #include "video_core/astc_policy.h"
 +#include "video_core/gbb_ahead_audit.h"
  #include <algorithm>
  #include <array>
  #include <numeric>
-@@ -3639,6 +3640,8 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
+@@ -4099,6 +4100,8 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
                                  HitchTraceDesc(image.info, image.gpu_addr)};
  
      image.flags &= ~ImageFlagBits::CpuModified;

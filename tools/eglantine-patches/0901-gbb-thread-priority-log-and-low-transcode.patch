@@ -1,9 +1,5 @@
-From: GrowingBlackBeans <gbb@local>
-Subject: [PATCH] EDEN_THREAD_PRIO: log what SetCurrentThreadPriority did (once per level); EDEN_GBB_TRANSCODE_LOW=1: texture transcode pool at low priority
-
----
 diff --git a/src/common/thread.cpp b/src/common/thread.cpp
-index 7b4dec3dce..0108d7c493 100644
+index 7b4dec3..0108d7c 100644
 --- a/src/common/thread.cpp
 +++ b/src/common/thread.cpp
 @@ -498,7 +498,26 @@ void SetCurrentThreadPriority(ThreadPriority new_priority) {
@@ -35,7 +31,7 @@ index 7b4dec3dce..0108d7c493 100644
  #endif
  }
 diff --git a/src/video_core/textures/workers.cpp b/src/video_core/textures/workers.cpp
-index e3a0f26cf2..9e3aa1a2d7 100644
+index e3a0f26..9e3aa1a 100644
 --- a/src/video_core/textures/workers.cpp
 +++ b/src/video_core/textures/workers.cpp
 @@ -20,7 +20,15 @@ Common::ThreadWorker& GetThreadWorkers() {

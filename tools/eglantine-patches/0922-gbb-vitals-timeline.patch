@@ -1,8 +1,8 @@
 diff --git a/src/core/hle/service/nx2_gsv.h b/src/core/hle/service/nx2_gsv.h
-index cea30b24db..f5ad21dd40 100644
+index c6082e4..8de1819 100644
 --- a/src/core/hle/service/nx2_gsv.h
 +++ b/src/core/hle/service/nx2_gsv.h
-@@ -38,6 +38,7 @@
+@@ -41,6 +41,7 @@
  #include "video_core/rasterizer_interface.h"
  #include "video_core/readback_wait.h"
  #include "video_core/gbb_ahead_audit.h"
@@ -10,7 +10,7 @@ index cea30b24db..f5ad21dd40 100644
  #include "video_core/renderer_base.h"
  #include "core/frontend/framebuffer_layout.h"
  #include "core/perf_stats.h"
-@@ -2098,6 +2099,14 @@ private:
+@@ -2166,6 +2167,14 @@ private:
          const auto composited = std::chrono::steady_clock::now();
          PaceToVblank(w[12], ctx.GetThread().GetOwnerProcess());
          const auto paced = std::chrono::steady_clock::now();
@@ -26,7 +26,7 @@ index cea30b24db..f5ad21dd40 100644
          // game is blocked here while Eden's GPU thread catches up (fence) and composites.
          {
 diff --git a/src/video_core/fence_manager.h b/src/video_core/fence_manager.h
-index 24b7da6dde..ae058f0847 100644
+index 77f0a27..831fae5 100644
 --- a/src/video_core/fence_manager.h
 +++ b/src/video_core/fence_manager.h
 @@ -26,6 +26,7 @@
@@ -37,7 +37,7 @@ index 24b7da6dde..ae058f0847 100644
  #include "video_core/gpu.h"
  #include "video_core/gpu_split.h"
  #include "video_core/host1x/host1x.h"
-@@ -662,6 +663,7 @@ private:
+@@ -697,6 +698,7 @@ private:
                  }
                  take_front();
              }
@@ -45,7 +45,7 @@ index 24b7da6dde..ae058f0847 100644
              if (!batch.front().fence->IsStubbed()) {
                  Common::HangSite site{"fence: waiting for the GPU"};
                  WaitFence(batch.front().fence);
-@@ -705,6 +707,9 @@ private:
+@@ -749,6 +751,9 @@ private:
              if (!batch.empty()) {
                  VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
              }
@@ -57,7 +57,7 @@ index 24b7da6dde..ae058f0847 100644
                  for (Released& released : batch) {
 diff --git a/src/video_core/gbb_trace.h b/src/video_core/gbb_trace.h
 new file mode 100644
-index 0000000000..83db442202
+index 0000000..83db442
 --- /dev/null
 +++ b/src/video_core/gbb_trace.h
 @@ -0,0 +1,250 @@
@@ -312,7 +312,7 @@ index 0000000000..83db442202
 +
 +} // namespace VideoCore::GbbTrace
 diff --git a/src/video_core/gpu_split.cpp b/src/video_core/gpu_split.cpp
-index bb4ed55cb3..9dc8ff1d50 100644
+index 854321c..121b8eb 100644
 --- a/src/video_core/gpu_split.cpp
 +++ b/src/video_core/gpu_split.cpp
 @@ -33,6 +33,7 @@
@@ -323,7 +323,7 @@ index bb4ed55cb3..9dc8ff1d50 100644
  #include "video_core/nx2.h"
  #include "video_core/nx2_fast_draw.h"
  #include "video_core/nx2_profile.h"
-@@ -777,6 +778,7 @@ void GpuSplit::NoteWait(DrainSite site, u64 start) {
+@@ -793,6 +794,7 @@ void GpuSplit::NoteWait(DrainSite site, u64 start) {
      const u64 elapsed = WaitClockNs() - start;
      wait_ns[index] += elapsed;
      ++wait_count[index];
@@ -331,7 +331,7 @@ index bb4ed55cb3..9dc8ff1d50 100644
      wait_max_ns[index] = std::max(wait_max_ns[index], elapsed);
  }
  
-@@ -1285,6 +1287,9 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
+@@ -1301,6 +1303,9 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
              }
          }
          u64 last_store = read_position;
@@ -341,7 +341,7 @@ index bb4ed55cb3..9dc8ff1d50 100644
          // Before any entry runs, so a front that sees these entries consumed also sees this.
          back_quiet.store(false, std::memory_order_seq_cst);
          g_back_busy.store(true, std::memory_order_relaxed);
-@@ -1331,9 +1336,18 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
+@@ -1347,9 +1352,18 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
              }
          }
          g_back_busy.store(false, std::memory_order_release);
@@ -361,7 +361,7 @@ index bb4ed55cb3..9dc8ff1d50 100644
 +    VideoCore::GbbTrace::GpuBusy(static_cast<u64>(ns));
 +}
 diff --git a/src/video_core/host1x/syncpoint_manager.cpp b/src/video_core/host1x/syncpoint_manager.cpp
-index 92c4eae988..473f85c914 100644
+index 92c4eae..473f85c 100644
 --- a/src/video_core/host1x/syncpoint_manager.cpp
 +++ b/src/video_core/host1x/syncpoint_manager.cpp
 @@ -6,6 +6,7 @@
@@ -383,18 +383,18 @@ index 92c4eae988..473f85c914 100644
  
  void SyncpointManager::IncrementHost(u32 syncpoint_id) {
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index ab1e83b9d1..9e9b03ab3a 100644
+index 959702d..090d770 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-@@ -47,6 +47,7 @@
- #include "shader_recompiler/ir_opt/oot_visual_workaround.h"
+@@ -51,6 +51,7 @@
  #include "shader_recompiler/program_header.h"
+ #include "video_core/renderer_vulkan/pipeline_memory_gate.h"
  #include "video_core/engines/kepler_compute.h"
 +#include "video_core/gbb_trace.h"
  #include "video_core/engines/maxwell_3d.h"
  #include <unordered_set>
  #include <atomic>
-@@ -2897,6 +2898,12 @@ void ReportRuntimePipeline(const char* kind, std::chrono::steady_clock::time_poi
+@@ -3033,6 +3034,12 @@ void ReportRuntimePipeline(const char* kind, std::chrono::steady_clock::time_poi
      static auto window = std::chrono::steady_clock::now();
      const auto now = std::chrono::steady_clock::now();
      const auto elapsed = now - begin;

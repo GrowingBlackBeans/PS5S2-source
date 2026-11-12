@@ -1,8 +1,8 @@
 diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
-index 5967ae5c41..a8bf443bca 100644
+index 78267d9..0bfe363 100644
 --- a/src/video_core/buffer_cache/buffer_cache.h
 +++ b/src/video_core/buffer_cache/buffer_cache.h
-@@ -2581,6 +2581,18 @@ void BufferCache<P>::PopAsyncBuffers() {
+@@ -2630,6 +2630,18 @@ void BufferCache<P>::PopAsyncBuffers() {
          // Only what no write replaced since the copy was taken: the rest is older than guest
          // memory (CPU writes) or than the GPU's copy (GPU writes, still to be downloaded).
          ranges.ForEachInRange(device_addr, copy.size, [&](DAddr start, DAddr end) {
@@ -22,7 +22,7 @@ index 5967ae5c41..a8bf443bca 100644
                                    end - start);
              if (superseded == nullptr || !superseded->Intersects(start, end - start)) {
 diff --git a/src/video_core/gbb_ahead_audit.h b/src/video_core/gbb_ahead_audit.h
-index c7bc687d3f..be490c6f51 100644
+index c7bc687..be490c6 100644
 --- a/src/video_core/gbb_ahead_audit.h
 +++ b/src/video_core/gbb_ahead_audit.h
 @@ -9,7 +9,10 @@
@@ -160,18 +160,18 @@ index c7bc687d3f..be490c6f51 100644
          s.totals = {};
          s.start = now;
 diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
-index cefc8963a6..2867081f94 100644
+index 0651683..819ccca 100644
 --- a/src/video_core/gpu.cpp
 +++ b/src/video_core/gpu.cpp
-@@ -484,6 +484,7 @@ struct GPU::Impl {
-     }
- 
-     VideoCore::RasterizerDownloadArea OnCPURead(DAddr addr, u64 size) {
+@@ -638,6 +638,7 @@ struct GPU::Impl {
+         // bool cached at start, per area lookup (not per read, not per draw).
+         const bool early_read_trace = VideoCommon::EarlyReadTrace::Enabled();
+         const u64 lookup_start = early_read_trace ? VideoCommon::EarlyReadTrace::NowUs() : 0;
 +        bool gbb_in_flight = false;
          if (VideoCore::GbbAheadAudit::On()) [[unlikely]] {
              // 0918: the game reads GPU-written memory while the frame it presented last may
              // still be on the GPU (with frame-ahead that frame can write these bytes still).
-@@ -494,9 +495,13 @@ struct GPU::Impl {
+@@ -648,9 +649,13 @@ struct GPU::Impl {
                      static_cast<u32>(fence >> 32), static_cast<u32>(fence));
              }
              VideoCore::GbbAheadAudit::NoteCpuRead(addr, in_flight);
@@ -182,6 +182,6 @@ index cefc8963a6..2867081f94 100644
 +            if (VideoCore::GbbAheadAudit::On()) [[unlikely]] {
 +                VideoCore::GbbAheadAudit::NoteCpuReadPreemptive(gbb_in_flight); // 0920
 +            }
-             return raster_area;
-         }
-         raster_area.preemtive = true;
+             // EDEN_UP_AHEAD_READ_SYNC (video_core/ahead_read_sync.h), live: a fence-downloaded
+             // range while the latest present ran ahead waits for that frame's bytes. Off: one
+             // byte test, and one plain load for Preflushable answers.

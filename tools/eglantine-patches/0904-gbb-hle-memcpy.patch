@@ -1,9 +1,5 @@
-From: GrowingBlackBeans <gbb@local>
-Subject: [PATCH] EDEN_GBB_HLE_MEMCPY=<main offset>: the guest memcpy/memmove as one host copy (translator host call + RET), counters in the 15 s report; off by default
-
----
 diff --git a/src/core/arm/dynarmic/arm_dynarmic_64.cpp b/src/core/arm/dynarmic/arm_dynarmic_64.cpp
-index 3711b53450..5461067697 100644
+index 3711b53..5461067 100644
 --- a/src/core/arm/dynarmic/arm_dynarmic_64.cpp
 +++ b/src/core/arm/dynarmic/arm_dynarmic_64.cpp
 @@ -4,6 +4,9 @@
@@ -101,7 +97,7 @@ index 3711b53450..5461067697 100644
  }
  
 diff --git a/src/core/core.cpp b/src/core/core.cpp
-index f0ab02ca37..761e20380e 100644
+index dbed283..21ea3d2 100644
 --- a/src/core/core.cpp
 +++ b/src/core/core.cpp
 @@ -79,6 +79,9 @@
@@ -128,7 +124,7 @@ index f0ab02ca37..761e20380e 100644
                      // bytes at those offsets, once, to disassemble the guest side of hot JIT blocks.
                      if (const char* dump = std::getenv("EDEN_GBB_DUMP_GUEST");
 diff --git a/src/core/loader/nso.cpp b/src/core/loader/nso.cpp
-index 20639619d3..8211c7853a 100644
+index 2063961..8211c78 100644
 --- a/src/core/loader/nso.cpp
 +++ b/src/core/loader/nso.cpp
 @@ -32,6 +32,7 @@
@@ -153,7 +149,7 @@ index 20639619d3..8211c7853a 100644
      process.LoadModule(system.Kernel(), std::move(codeset), load_base);
      if (name == "main" && process.GetProgramId() == Settings::MarioKartWorldProgramId) {
 diff --git a/src/dynarmic/src/dynarmic/frontend/A64/translate/a64_translate.cpp b/src/dynarmic/src/dynarmic/frontend/A64/translate/a64_translate.cpp
-index 8299aa0801..717abb0894 100644
+index 8299aa0..717abb0 100644
 --- a/src/dynarmic/src/dynarmic/frontend/A64/translate/a64_translate.cpp
 +++ b/src/dynarmic/src/dynarmic/frontend/A64/translate/a64_translate.cpp
 @@ -6,6 +6,8 @@

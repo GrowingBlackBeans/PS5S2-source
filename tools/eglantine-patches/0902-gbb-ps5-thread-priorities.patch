@@ -1,9 +1,5 @@
-From: GrowingBlackBeans <gbb@local>
-Subject: [PATCH] EDEN_GBB_PS5_PRIO=1: thread priorities through libkernel pthread_setprio on the PS5 (no POSIX range there), relative to each thread default, off by default
-
----
 diff --git a/src/common/thread.cpp b/src/common/thread.cpp
-index 0108d7c493..28c69def54 100644
+index 0108d7c..28c69de 100644
 --- a/src/common/thread.cpp
 +++ b/src/common/thread.cpp
 @@ -447,6 +447,12 @@ void RememberCurrentThreadNice(pid_t tid, s32 nice_value) {

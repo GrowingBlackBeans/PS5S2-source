@@ -1,9 +1,5 @@
-From: GrowingBlackBeans <gbb@local>
-Subject: [PATCH] eden_core_guest_tid: the guest thread each emulated core last entered, for the stack sampler
-
----
 diff --git a/src/core/hle/kernel/physical_core.cpp b/src/core/hle/kernel/physical_core.cpp
-index c3ae7629aa..feb8f2e794 100644
+index c3ae762..feb8f2e 100644
 --- a/src/core/hle/kernel/physical_core.cpp
 +++ b/src/core/hle/kernel/physical_core.cpp
 @@ -17,6 +17,11 @@

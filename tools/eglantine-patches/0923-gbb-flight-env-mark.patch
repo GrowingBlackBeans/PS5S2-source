@@ -1,5 +1,5 @@
 diff --git a/src/video_core/gbb_trace.h b/src/video_core/gbb_trace.h
-index 83db442202..2af8b0e4db 100644
+index 83db442..2af8b0e 100644
 --- a/src/video_core/gbb_trace.h
 +++ b/src/video_core/gbb_trace.h
 @@ -9,6 +9,7 @@
@@ -190,10 +190,10 @@ index 83db442202..2af8b0e4db 100644
          const double since = static_cast<double>(begin_ns - s.first_present_ns) / 1e9;
          if (!s.recording.load() && since >= tl.start_s) {
 diff --git a/src/video_core/gpu_split.cpp b/src/video_core/gpu_split.cpp
-index 9dc8ff1d50..1d8ed48a96 100644
+index 121b8eb..2413725 100644
 --- a/src/video_core/gpu_split.cpp
 +++ b/src/video_core/gpu_split.cpp
-@@ -1351,3 +1351,8 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
+@@ -1367,3 +1367,8 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
  extern "C" void eden_gbb_trace_gpu_busy(unsigned long long ns) {
      VideoCore::GbbTrace::GpuBusy(static_cast<u64>(ns));
  }
