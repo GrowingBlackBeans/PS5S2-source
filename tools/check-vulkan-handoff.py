@@ -82,6 +82,11 @@ struct Scheduler {
     void WorkerThread(std::stop_token);
     void AcquireNewChunk() { chunk = std::make_unique<CommandChunk>(); }
     void AllocateWorkerCommandBuffer() {}
+    // GrowingBlackBeans, 13 Nov 2026: EDEN_UP_UPLOAD_RUNS (Vampinity's 0536) gave the scheduler an
+    // upload batch, and DispatchWork now flushes it. The handoff this file checks is the drain and
+    // worker logic, for which an upload flush is a no-op, so it is stubbed like the two above.
+    bool uploads_pending{};
+    void FlushUploads() { uploads_pending = false; }
 };
 '''
 code += '\n'.join(method(name) for name in ['WaitWorker', 'DispatchWork', 'WorkerThread'])

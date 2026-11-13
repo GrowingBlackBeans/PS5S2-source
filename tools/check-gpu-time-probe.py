@@ -14,6 +14,10 @@ code=r'''
 #include <utility>
 #include <vector>
 using u32=unsigned;using u64=uint64_t;
+// GrowingBlackBeans, 13 Nov 2026: our 0922 (EDEN_GBB_VITALS) added this hook to
+// headless/gpu_time_probe.inc, which this check compiles on its own, so the harness has to define
+// it. It feeds host GPU time to the vitals line and does not affect the query logic under test.
+extern "C" void eden_gbb_trace_gpu_busy(unsigned long long){}
 constexpr unsigned VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO=1,VK_QUERY_TYPE_TIMESTAMP=2,
  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT=3,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT=4,VK_QUERY_RESULT_64_BIT=1,VK_SUCCESS=0;
 struct State { unsigned creates{},destroys{},waits{},resets{},writes{};bool ready=true,alive=true;unsigned bits=8;double period=2; } state;

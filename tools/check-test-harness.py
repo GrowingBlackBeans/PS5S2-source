@@ -25,7 +25,10 @@ skip = main[main.index('const char* const skip = !Eden::TestHarness::BootArmed()
 assert all(reason in skip for reason in ('"not_armed"', '!last_crash.report.empty() ? "crash"',
                                          'stop_limit_restart ? "stop_limit"', '!forwarded_game.empty() ? "forwarded"')), skip
 assert 'Eden::TestHarness::MarkBooted();' in main[main.index('if (!skip) {'):main.index('EDEN_TEST boot title=')]
-assert 'test_session{pad->Mapping(), session_start, guest, game_title};' in main, 'a script is told its game'
+# GrowingBlackBeans, 13 Nov 2026: T134 (2a50c29) added a fifth argument, test_look, and wrapped
+# the line, so the old one-line form never matches. Still pins the four arguments and their
+# order, which is what 'a script is told its game' is about.
+assert 'test_session{pad->Mapping(), session_start, guest, game_title' in main, 'a script is told its game'
 # Every way out reads test-quit: the top of the app's loop, while a game loads, in the game, in the launcher.
 top = main.index('for (;;) {\n        Eden::StopLimit::End();')
 assert main.index('if (Eden::TestHarness::QuitAsked()) {', top) < main.index('selected_game = SelectEglantinePS5Game(', top)

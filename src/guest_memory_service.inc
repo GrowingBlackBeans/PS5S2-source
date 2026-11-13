@@ -348,6 +348,11 @@ SwapCounters swap_counters;
 constexpr std::size_t PackMinGainPages = 16;
 std::atomic<std::size_t> packed_pages_held{0};
 std::atomic<std::uint64_t> pack_not_worth{0};
+// GrowingBlackBeans, 13 Nov 2026: these two were declared inside
+// #if defined(PS5_NATIVE) && defined(EDEN_SWAP_LZ4), but the EDEN_SWAP_PACK report below reads
+// them unguarded, so any build without both defines fails to compile. Moved beside the other
+// pack counters; they read 0 where the feature is not compiled in, and the log keeps its shape.
+std::atomic<std::uint64_t> packed_in_place{0}, pack_tail_refused{0};
 std::size_t PackedPages(std::uint32_t bytes) noexcept {
     return (bytes + FinePage - 1) / FinePage;
 }
@@ -919,7 +924,6 @@ bool SwapWrite(const void* from, std::uint32_t place) noexcept {
 // as EDEN_CRAM_FINE_IN_PLACE asks: a block's second half is released on its own, then its first (run
 // 126 saw the console take a tail back, 1,162 slots). A refusal leaves the switch off for the session.
 std::atomic<int> pack_in_place{0}; // 0 not asked yet, 1 on, 2 off
-std::atomic<std::uint64_t> packed_in_place{0}, pack_tail_refused{0};
 bool PackInPlace() noexcept {
     const int state = pack_in_place.load(std::memory_order_relaxed);
     if (state != 0) return state == 1;
