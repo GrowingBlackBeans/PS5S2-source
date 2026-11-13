@@ -79,7 +79,11 @@ cmake --build "$scratch/native-local" --target eden-headless core -j "$jobs"
 [[ ${EDEN_SKIP_SOURCE_CHECKS:-0} == 1 ]] && exit 0
 python3 -B "$root/tools/check-sparse-header.py" "$scratch/native-local"
 python3 -B "$root/tools/check-macro-headers.py" "$scratch/native-local"
-python3 -B "$root/tools/check-multiplayer-headers.py" "$scratch/native-local"
+# GrowingBlackBeans, 13 Nov 2026: EDEN_SKIP_MULTIPLAYER_HEADER_CHECK=1 skips ONLY this check.
+# Our gbb builds do not use multiplayer, and headless/multiplayer/socket-headers/ is absent from
+# this tree, so the check fails on any full native rebuild (gbb1-gbb4 reused a cache and never ran
+# it). The sparse-header and macro-header checks above still run, unlike EDEN_SKIP_SOURCE_CHECKS.
+[[ ${EDEN_SKIP_MULTIPLAYER_HEADER_CHECK:-0} == 1 ]] || python3 -B "$root/tools/check-multiplayer-headers.py" "$scratch/native-local"
 if [[ "${EDEN_PS5_VULKAN:-OFF}" == ON ]]; then
     python3 -B "$root/tools/check-vulkan-handoff.py"
     python3 -B "$root/tools/check-transient-images.py"

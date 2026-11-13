@@ -55,7 +55,11 @@ python3 -B "$root/headless/check_slab_lifetime.py" \
 cmake --build "$scratch/build" --target eden-headless eden-romfs-check eden-devices-check eden-scalar-check eden-memory-check eden-ryujinx-check eden-mods-check eden-shader-cache-check eden-settings-check eden-patch-library-check eden-update-check eden-update-files-check eden-profiles-check eden-save-sync-check -j "${EDEN_BUILD_JOBS:-$(nproc)}"
 python3 -B "$root/tools/check-sparse-header.py" "$scratch/build"
 python3 -B "$root/tools/check-macro-headers.py" "$scratch/build"
-python3 -B "$root/tools/check-multiplayer-headers.py" "$scratch/build"
+# GrowingBlackBeans, 13 Nov 2026: EDEN_SKIP_MULTIPLAYER_HEADER_CHECK=1 skips ONLY this check.
+# Our gbb builds do not use multiplayer, and headless/multiplayer/socket-headers/ is absent from
+# this tree, so the check fails on any full native rebuild (gbb1-gbb4 reused a cache and never ran
+# it). The sparse-header and macro-header checks above still run, unlike EDEN_SKIP_SOURCE_CHECKS.
+[[ ${EDEN_SKIP_MULTIPLAYER_HEADER_CHECK:-0} == 1 ]] || python3 -B "$root/tools/check-multiplayer-headers.py" "$scratch/build"
 python3 -B "$root/tools/check-macro-native.py"
 python3 -B "$root/tools/check-heap-growth.py"
 python3 -B "$root/tools/check-crash-report.py"

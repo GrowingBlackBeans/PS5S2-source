@@ -1,0 +1,84 @@
+0932: the read-sync escape dial (EDEN_GBB_READ_SYNC_ESCAPE)
+
+GrowingBlackBeans, 13 Nov 2026. On top of Vampinity's 0567 (up-ahead-read-sync), after our 0929
+and 0930. The wait, its escape and the counter are Vampinity's; this only makes the timer settable.
+
+RC1's census (13 Nov, t134-gbb4, 167,681 synced reads over eleven 10 s windows): fence waits are
+133,609 ms (84.4%) against 24,614 ms (15.6%) of flush round trips, 62,168 waits at 2.15 ms each,
+and 0567's counter puts 60,480 of 64,897 fence waits (93.2%) at the 2 ms escape. That is about 77%
+of everything read sync spends waiting, in a wait that ends WITHOUT the fence either way.
+
+Unset keeps 2 ms, the 500 us yield phase and the 250 us sleep step: gbb4's behaviour exactly. The
+setting is recorded per run by 0923's EDEN_GBB_ENV line, so there is no new log line.
+
+--- a/src/video_core/ahead_read_sync.h
++++ b/src/video_core/ahead_read_sync.h
+@@ -65,7 +65,45 @@
+ /// The longest a read waits for the presented frame's fence before it flushes anyway.
+ inline constexpr s64 WaitCapMs = 50;
+ /// After this long a wait also ends when a GPU channel is suspended on a semaphore acquire.
+-inline constexpr s64 EscapeAfterNs = 2'000'000;
++/// 0567's value, and what EDEN_GBB_READ_SYNC_ESCAPE keeps when it is unset.
++inline constexpr s64 EscapeAfterNsDefault = 2'000'000;
++
++/// 0932, the escape dial. EDEN_GBB_READ_SYNC_ESCAPE=<microseconds>: how long a read's fence wait
++/// runs before it gives up because a channel is suspended on a semaphore acquire. Unset, 0 or
++/// unreadable keeps 0567's 2 ms. Floor 10 us, under which the wait is all clock reads.
++///
++/// Why it is a dial: the census (0930) on t134-gbb4 measured 93% of fence waits ending here and
++/// about 77% of all read sync wait time inside this timer. The wait ends without the fence either
++/// way, so a shorter one returns the same bytes, sooner.
++[[nodiscard]] inline s64 ParseEscapeNs(const char* text) {
++    if (text == nullptr) {
++        return EscapeAfterNsDefault;
++    }
++    char* end = nullptr;
++    const long long us = std::strtoll(text, &end, 10);
++    if (end == text || us <= 0) {
++        return EscapeAfterNsDefault;
++    }
++    return (std::max)(static_cast<s64>(10'000), static_cast<s64>(us) * 1'000);
++}
++
++[[nodiscard]] inline s64 EscapeAfterNs() {
++    static const s64 ns = ParseEscapeNs(std::getenv("EDEN_GBB_READ_SYNC_ESCAPE"));
++    return ns;
++}
++
++/// The yield phase and the sleep step follow the escape, so a short escape is not overshot by a
++/// whole sleep. At the 2 ms default these are 500 us and 250 us: 0567's values exactly.
++[[nodiscard]] inline s64 YieldUntilNs() {
++    static const s64 ns = (std::min)(static_cast<s64>(500'000), EscapeAfterNs() / 4);
++    return ns;
++}
++
++[[nodiscard]] inline s64 SleepStepUs() {
++    static const s64 us =
++        std::clamp(EscapeAfterNs() / 8'000, static_cast<s64>(25), static_cast<s64>(250));
++    return us;
++}
+ 
+ /// 1 while the game's latest present returned with its own fence not reached, 2 for the same
+ /// while EDEN_UP_AHEAD_READ_SYNC_AUTO has read sync armed. Written only by the nx2:vi2 present
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -947,15 +947,16 @@
+                     // Past EscapeAfterNs with a channel suspended on a semaphore acquire: the
+                     // frame may wait on a release this thread makes later (as AheadGuard's
+                     // HoldWriter, which lets such writers go).
+-                    if (now - start >= ReadSync::EscapeAfterNs &&
++                    if (now - start >= ReadSync::EscapeAfterNs() &&
+                         scheduler.HasPendingChannelsAnyThread()) {
+                         counters.fence_escapes.fetch_add(1, std::memory_order_relaxed);
+                         break;
+                     }
+-                    if (now - start < 500'000) {
++                    if (now - start < ReadSync::YieldUntilNs()) {
+                         std::this_thread::yield();
+                     } else {
+-                        std::this_thread::sleep_for(std::chrono::microseconds{250});
++                        std::this_thread::sleep_for(
++                            std::chrono::microseconds{ReadSync::SleepStepUs()});
+                     }
+                 }
+             }
