@@ -1,0 +1,53 @@
+From: EglantinePS5
+Subject: [PATCH] up: EDEN_UP_AHEAD_GUARD_ORDER_PROBE=1, waveydude W-23 marker (off unless set)
+
+Port to T134 of waveydude's opt-in W-23 guard marker ("Trace two-slot guard markers during
+semaphore suspension"), GreenHatBoy discussion 2, comment 19600367. Author of the change:
+waveydude. Taken as Vampinity's 1038 plus its checker fix 1039 (source/T184), folded into one
+patch and ported unchanged; the log text is kept so waveydude's tools read our logs.
+
+With EDEN_UP_AHEAD_GUARD_SLOTS=2, the RunInOrder callback that calls AheadGuard::BackPassed
+checks, when EDEN_UP_AHEAD_GUARD_ORDER_PROBE=1, whether any channel is suspended on a semaphore
+while that present's fence is still pending. Each hit counts; the first 16 and every 64th log
+one line with the running count. BackPassed runs as before in every case.
+
+Unset: the switch is read once into a static and the exact pre-patch callback is queued, so off
+costs nothing per present (this is what 1039 fixed in 1038). Touches nx2_gsv.h only, not a
+translation id input: KEEPS THE STORE.
+---
+--- a/src/core/hle/service/nx2_gsv.h
++++ b/src/core/hle/service/nx2_gsv.h
+@@ -2172,8 +2172,31 @@
+             // EDEN_UP_AHEAD_GUARD_SLOTS=2: runs on the back after this frame's command lists, so
+             // the guard knows which frame the back records (whose copies its reads take).
+             if (VideoCommon::AheadGuard::SlotCount() == 2) {
+-                system.GPU().RunInOrder(
+-                    [n = m_presents] { VideoCommon::AheadGuard::BackPassed(n); });
++                // EDEN_UP_AHEAD_GUARD_ORDER_PROBE=1 (waveydude's W-23 marker, off unless set):
++                // logs when this marker runs while a channel is suspended on a semaphore and
++                // this present's fence is still pending; first 16 events, then every 64th.
++                // Read once (checker): unset, T181's own callback runs, no getenv per present.
++                static const bool order_probe = Common::PeSwitch("EDEN_UP_AHEAD_GUARD_ORDER_PROBE");
++                if (!order_probe) {
++                    system.GPU().RunInOrder(
++                        [n = m_presents] { VideoCommon::AheadGuard::BackPassed(n); });
++                } else {
++                system.GPU().RunInOrder([sys = &system, n = m_presents, fence_id = ~w[22],
++                                         fence_value = w[24]] {
++                    if (sys->GPU().HasSuspendedChannels() &&
++                        !sys->Host1x().GetSyncpointManager().IsReadyGuest(fence_id, fence_value)) {
++                        static std::atomic<u64> pending_markers{};
++                        const u64 count = pending_markers.fetch_add(1, std::memory_order_relaxed) + 1;
++                        if (count <= 16 || count % 64 == 0) {
++                            LOG_INFO(Service,
++                                     "EDEN_AHEAD_GUARD_ORDER present #{} marker ran with a suspended "
++                                     "channel and pending fence ({}, {}), count {}",
++                                     n, fence_id, fence_value, count);
++                        }
++                    }
++                    VideoCommon::AheadGuard::BackPassed(n);
++                });
++                }
+             }
+         }
+         m_previous2_fence_id = m_previous_fence_id;
