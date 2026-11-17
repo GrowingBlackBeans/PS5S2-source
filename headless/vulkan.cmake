@@ -207,12 +207,24 @@ sirit_location=${eden_tid_sirit_location}
 spirv_headers=${eden_tid_spirv}
 driver=${EDEN_VULKAN_DRIVER}
 " CONDITION $<COMPILE_LANGUAGE:CXX>)
+# GrowingBlackBeans, 16 Nov 2026, for the warm control arm only. With $EDEN_FORCE_TRANSLATION_ID set
+# at configure time the generator writes that id instead of the one it computes
+# (gen-translation-id.py --test-force-id, its own TEST ONLY flag), so a shader store prepared by another
+# build of this same code loads instead of being thrown away. Unset, this changes nothing and the id is
+# computed as before. The emulator's code is untouched either way: only the 32-hex constant in
+# translation_id.h differs. Never in a build that is shared - the generator says so itself.
+set(eden_tid_force "")
+if(DEFINED ENV{EDEN_FORCE_TRANSLATION_ID} AND NOT "$ENV{EDEN_FORCE_TRANSLATION_ID}" STREQUAL "")
+    set(eden_tid_force --test-force-id "$ENV{EDEN_FORCE_TRANSLATION_ID}")
+    message(STATUS "EDEN translation id FORCED to $ENV{EDEN_FORCE_TRANSLATION_ID} (test build)")
+endif()
 add_custom_command(OUTPUT "${eden_tid_header}"
     COMMAND python3 "${PORT_ROOT}/tools/gen-translation-id.py"
         --source "${PROJECT_SOURCE_DIR}" --port-build "${PORT_BUILD_DIR}"
         --context "${eden_tid_context}" --out "${eden_tid_header}"
         --depfile "${PORT_BUILD_DIR}/translation_id.d"
         --inventory "${PORT_BUILD_DIR}/translation_inputs.txt"
+        ${eden_tid_force}
     DEPENDS "${PORT_ROOT}/tools/gen-translation-id.py" "${eden_tid_context}"
     DEPFILE "${PORT_BUILD_DIR}/translation_id.d"
     COMMENT "EDEN translation id (EDEN_UP_SHADER_PREP_SOURCE_STAMP)"
