@@ -791,6 +791,66 @@ bool MemoryAllocator::NoFallbackLeft(const VkImageCreateInfo& ci) const {
              '                                           &allocation, &alloc_info)',
              'buffer of %llu bytes, usage 0x%x', BUFFER_VALUES)),
 ])
+
+# GrowingBlackBeans, 6 Dec 2026 (a186-gbb4): waveydude's W-40 refusal fit (GreenHatBoy PR #44, v2), the
+# allocator half, ported by function onto the alpha. EDEN_UP_PACK_REFUSAL_FIT=1 (exactly 1) sizes a refused
+# allocation's synchronous pack to max(2 x refused, 8 MiB) instead of the full lend; unset, the only change is
+# a scope object per allocation that does nothing (RefusalTrace::Scope reads the switch once). Unlike adapt(),
+# every anchor here must match exactly once or the build stops: a fit that silently lost a hunk would test
+# something other than the patch.
+def refit_allocator(destination, replacements):
+    path = output / destination
+    text = path.read_text()
+    for old, new in replacements:
+        if text.count(old) != 1:
+            sys.exit(f"[REFIT-ANCHOR] {destination}: {old[:90]!r} matches {text.count(old)}, expected 1")
+        text = text.replace(old, new)
+    path.write_text(text)
+
+_buffer_scope = ("    const auto* const kind = ::Eden::RefusalTrace::CurrentKind();\n"
+                 "    const ::Eden::RefusalTrace::Scope request{\n"
+                 "        {kind && std::string_view{kind} == \"staging\" ? \"staging\" : \"buffer\", ci.size}};\n")
+refit_allocator("vulkan_memory_allocator.cpp", [
+    ("#include \"performance.h\"\n",
+     "#include \"performance.h\"\n#include \"refusal_trace.h\"\n#include \"refusal_fit.h\"\n#include <string_view>\n"),
+    ("    const u64 reclaimed = staging + heap + lent < lend && eden_guest_memory_reclaim ? eden_guest_memory_reclaim(lend) : 0;\n",
+     "    ::Eden::RefusalTrace::PackScan scan{};\n"
+     "    auto refusal = ::Eden::RefusalTrace::Refused(wanted, \"allocator\", \"unknown\");\n"
+     "    refusal.scan = &scan;\n"
+     "    // The allocator's smaller 32 MiB reclaim already takes the ordinary swap path.\n"
+     "    // Fit only requests that would have entered the synchronous pack.\n"
+     "    refusal.fit_pack = ::Eden::RefusalFit::Enabled() && wanted != 0 &&\n"
+     "                       lend >= ::Eden::RefusalFit::FollowUpBytes;\n"
+     "    const u64 target = refusal.fit_pack ? ::Eden::RefusalFit::RoundedAsk(wanted) : lend;\n"
+     "    const u64 asked = staging + heap + lent < lend && eden_guest_memory_reclaim ? target : 0;\n"
+     "    const auto started = ::Eden::RefusalTrace::NowNs();\n"
+     "    const ::Eden::RefusalTrace::Scope scope{refusal};\n"
+     "    const u64 reclaimed = asked != 0 ? eden_guest_memory_reclaim(asked) : 0;\n"
+     "    ::Eden::RefusalTrace::LogAttempt(refusal, asked, reclaimed, started,\n"
+     "                                   ::Eden::RefusalTrace::NowNs());\n"),
+    ("vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci, bool dedicated) const\n{\n",
+     "vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci, bool dedicated) const\n{\n"
+     "    const ::Eden::RefusalTrace::Scope request{\n"
+     "        {\"image\", 0, ci.extent.width, ci.extent.height, ci.extent.depth,\n"
+     "         static_cast<unsigned>(ci.format), ci.arrayLayers, ci.mipLevels}};\n"),
+    ("                                                   VkDeviceSize &offset) const {\n    const VmaAllocationCreateInfo alloc_ci{\n",
+     "                                                   VkDeviceSize &offset) const {\n"
+     "    const ::Eden::RefusalTrace::Scope request{{\"vma_block\", requirements.size}};\n"
+     "    const VmaAllocationCreateInfo alloc_ci{\n"),
+    ("vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const {\n",
+     "vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const {\n" + _buffer_scope),
+    ("                                         VkDeviceSize min_alignment) const {\n    if (min_alignment <= 1) {\n",
+     "                                         VkDeviceSize min_alignment) const {\n" + _buffer_scope +
+     "    if (min_alignment <= 1) {\n"),
+    ("vk::Buffer MemoryAllocator::CreateBufferInHoles(const VkBufferCreateInfo &ci, MemoryUsage usage) const {\n",
+     "vk::Buffer MemoryAllocator::CreateBufferInHoles(const VkBufferCreateInfo &ci, MemoryUsage usage) const {\n" + _buffer_scope),
+    ("MemoryCommit MemoryAllocator::Commit(const VkMemoryRequirements &reqs, MemoryUsage usage)\n{\n",
+     "MemoryCommit MemoryAllocator::Commit(const VkMemoryRequirements &reqs, MemoryUsage usage)\n{\n"
+     "    const ::Eden::RefusalTrace::Scope request{{\"vma_block\", reqs.size}};\n"),
+    ("MemoryCommit MemoryAllocator::Commit(const vk::Buffer &buffer, MemoryUsage usage) {\n",
+     "MemoryCommit MemoryAllocator::Commit(const vk::Buffer &buffer, MemoryUsage usage) {\n"
+     "    const ::Eden::RefusalTrace::Scope request{{\"buffer\"}};\n"),
+])
 # Staging buffers (headless/staging_buffers.h): above 16 MiB a buffer the CPU writes or reads is its
 # transfer rounded up to 16 MiB instead of the next power of two, a kept buffer is handed out again
 # only when it holds the transfer, and a refused buffer is asked for once more after the kept ones

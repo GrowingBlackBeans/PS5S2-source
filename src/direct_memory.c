@@ -22,6 +22,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 int __real_sceKernelAllocateDirectMemory(int64_t, int64_t, size_t, size_t, int, int64_t *);
 int __real_sceKernelReleaseDirectMemory(int64_t, size_t);
@@ -224,7 +225,8 @@ static int64_t eden_direct_band2(int64_t total) {
 int eden_direct_low(size_t size, size_t alignment, int type, int64_t *start);
 
 /* Memory from as high in the pool as there is room; from anywhere when the top has none. */
-int eden_direct_high(size_t size, size_t alignment, int type, int64_t *start) {
+static int eden_direct_high_impl(size_t size, size_t alignment, int type, int64_t *start,
+                                 int *placed_high) {
   const int64_t total = sceKernelGetDirectMemorySize();
   const int64_t bytes = (int64_t)size;
   if (bytes <= 0 || total <= 0) return eden_direct_take(0, total, size, alignment, type, start);
@@ -234,6 +236,7 @@ int eden_direct_high(size_t size, size_t alignment, int type, int64_t *start) {
   while (size == EDEN_DIRECT_SMALL && eden_direct_hole_count != 0) {
     const int64_t hole = eden_direct_holes[--eden_direct_hole_count];
     if (hole >= band && eden_direct_take(hole, hole + bytes, size, alignment, type, start) == 0) {
+      if (placed_high) *placed_high = 1;
       eden_direct_release();
       return 0;
     }
@@ -245,12 +248,17 @@ int eden_direct_high(size_t size, size_t alignment, int type, int64_t *start) {
     next = at;
     if (eden_direct_take(at, at + bytes, size, alignment, type, start) == 0) {
       eden_direct_floor = at;
+      if (placed_high) *placed_high = 1;
       eden_direct_release();
       return 0;
     }
   }
   eden_direct_release();
   return eden_direct_low(size, alignment, type, start);
+}
+
+int eden_direct_high(size_t size, size_t alignment, int type, int64_t *start) {
+  return eden_direct_high_impl(size, alignment, type, start, NULL);
 }
 
 /* Session/graphics allocations prefer outside the guest band; full-pool recovery stays. */
@@ -288,13 +296,17 @@ int eden_direct_guest(size_t size, size_t alignment, int type, int64_t *start) {
  * asks (the driver's allocator; no such symbol in a build without that driver), by their sizes
  * and by being the first of those sizes in that order. */
 extern void eden_radv_private_radv_ps5_memory_alloc(void) __attribute__((weak));
+extern void __real_eden_radv_private_radv_ps5_memory_alloc(void) __attribute__((weak));
 #define EDEN_DIRECT_RING ((size_t)16 << 20)
 #define EDEN_DIRECT_PAGE ((size_t)16 << 10)
 static atomic_int eden_direct_driver_kept; /* 0: neither yet; 1: the ring; 2: the marker page too */
 
 static int eden_direct_driver_keeps(size_t size, const void *caller) {
-  const char *const allocator = (const char *)(uintptr_t)&eden_radv_private_radv_ps5_memory_alloc;
-  if (!allocator || (const char *)caller < allocator || (const char *)caller >= allocator + 2048) return 0;
+  /* The plain reference can name the wrapper when linked with --wrap. */
+  const uintptr_t real = (uintptr_t)&__real_eden_radv_private_radv_ps5_memory_alloc;
+  const uintptr_t allocator = real ? real : (uintptr_t)&eden_radv_private_radv_ps5_memory_alloc;
+  const uintptr_t address = (uintptr_t)caller;
+  if (!allocator || address < allocator || address - allocator >= 2048) return 0;
   int kept = atomic_load_explicit(&eden_direct_driver_kept, memory_order_relaxed);
   if (kept == 0 && size == EDEN_DIRECT_RING)
     return atomic_compare_exchange_strong(&eden_direct_driver_kept, &kept, 1);
@@ -307,11 +319,22 @@ int __wrap_sceKernelAllocateDirectMemory(int64_t from, int64_t to, size_t size, 
                                          int64_t *start) {
   /* A thread's stack or the driver's zero block, asked for anywhere in the pool; and the
    * driver's command ring and marker page. */
-  if (from == 0 && start && to >= sceKernelGetDirectMemorySize() &&
-      (size == EDEN_DIRECT_SMALL || eden_direct_driver_keeps(size, __builtin_return_address(0))))
-    return eden_direct_high(size, alignment, type, start);
-  if (from == 0 && start && to >= sceKernelGetDirectMemorySize())
+  if (from == 0 && start && to >= sceKernelGetDirectMemorySize()) {
+    if (size == EDEN_DIRECT_SMALL) return eden_direct_high(size, alignment, type, start);
+    if (eden_direct_driver_keeps(size, __builtin_return_address(0))) {
+      int placed_high = 0;
+      const int result = eden_direct_high_impl(size, alignment, type, start, &placed_high);
+      const char *fit = getenv("EDEN_UP_PACK_REFUSAL_FIT");
+      if (fit && fit[0] == '1' && fit[1] == '\0') {
+        fprintf(stderr, "EDEN_UP_PACK_REFUSAL_FIT driver_keep=%s bytes=%zu placement=%s offset=%lld\n",
+                size == EDEN_DIRECT_RING ? "ring" : "marker", size,
+                result != 0 ? "failed" : placed_high ? "high" : "fallback",
+                result == 0 ? (long long)*start : -1LL);
+      }
+      return result;
+    }
     return eden_direct_low(size, alignment, type, start);
+  }
   return eden_direct_take(from, to, size, alignment, type, start);
 }
 

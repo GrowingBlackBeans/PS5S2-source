@@ -569,6 +569,55 @@ std::atomic<std::uint64_t> pack_not_worth{0};
 std::size_t PackedPages(std::uint32_t bytes) noexcept {
     return (bytes + FinePage - 1) / FinePage;
 }
+enum class PackFailure : unsigned {
+    NoView = 1, NoDestination = 2, FileRefused = 4, TailRelease = 8,
+    NotWorth = 16, StateChanged = 32, Unpack = 64, NoFileSlot = 128,
+};
+
+struct PackFailureAudit {
+    unsigned reasons{};
+    std::uint64_t local{};
+    bool slot_failed{};
+    std::size_t spare_uses{};
+    std::size_t spare_taken{};
+    std::size_t spare_refilled{};
+};
+thread_local PackFailureAudit* pack_failure_audit = nullptr;
+
+class PackFailureScope {
+public:
+    explicit PackFailureScope(PackFailureAudit* audit) noexcept : audit{audit} {
+        if (audit) {
+            previous = pack_failure_audit;
+            pack_failure_audit = audit;
+        }
+    }
+    ~PackFailureScope() {
+        if (audit) pack_failure_audit = previous;
+    }
+    PackFailureScope(const PackFailureScope&) = delete;
+    PackFailureScope& operator=(const PackFailureScope&) = delete;
+private:
+    PackFailureAudit* audit;
+    PackFailureAudit* previous{};
+};
+
+void NotePackFailure(PackFailure reason) noexcept {
+    if (pack_failure_audit) {
+        pack_failure_audit->reasons |= static_cast<unsigned>(reason);
+        if (reason != PackFailure::NotWorth && reason != PackFailure::StateChanged)
+            pack_failure_audit->slot_failed = true;
+    }
+}
+
+void CountPackFailure(PackFailure reason) noexcept {
+    if (pack_failure_audit) {
+        ++pack_failure_audit->local;
+        NotePackFailure(reason);
+    }
+    swap_counters.failures.fetch_add(1, std::memory_order_relaxed);
+}
+
 std::uint64_t NowNs() noexcept {
     timespec now{};
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -728,7 +777,8 @@ std::uint32_t FreeSlabEntry() noexcept {
 // Under swap_out_mutex: `physical`, a whole block, is the open slab now (entry `index`, from
 // FreeSlabEntry); the one before is closed and goes back if nothing is left in it. Not while a view
 // of the one before is mapped.
-void OpenSlab(std::uint32_t index, std::int64_t physical) noexcept {
+bool OpenPackSlab(std::uint32_t index, std::int64_t physical, std::uint32_t& open,
+                  std::size_t& used) noexcept {
     PackSlab& fresh = pack_slabs[index];
     fresh.physical.store(physical, std::memory_order_relaxed);
     fresh.bytes.store(0, std::memory_order_relaxed);
@@ -736,12 +786,56 @@ void OpenSlab(std::uint32_t index, std::int64_t physical) noexcept {
     fresh.used.store(true, std::memory_order_release);
     guest_committed.fetch_add(SparseSlot, std::memory_order_relaxed);
     pack_store_slabs.fetch_add(1, std::memory_order_relaxed);
-    const std::uint32_t closed = open_slab;
-    open_slab = index;
-    open_used = 0;
-    if (closed != NoSlab && pack_slabs[closed].live.fetch_sub(SlabOpen, std::memory_order_acq_rel) == SlabOpen)
-        ReleaseSlab(closed);
+    const std::uint32_t closed = open;
+    open = index;
+    used = 0;
+    const bool released = closed != NoSlab &&
+                          pack_slabs[closed].live.fetch_sub(SlabOpen, std::memory_order_acq_rel) == SlabOpen;
+    if (released) ReleaseSlab(closed);
+    return released;
 }
+void OpenSlab(std::uint32_t index, std::int64_t physical) noexcept {
+    OpenPackSlab(index, physical, open_slab, open_used);
+}
+
+// Only PackOutAny may take from this bank, and only if the normal destination
+// allocation was refused. A dedicated open slab packs more than one copy into
+// each borrowed block. The first source block replaces that spare in the bank.
+constexpr std::size_t PackSpareMaximum = 32;
+std::int64_t pack_spares[PackSpareMaximum];
+std::size_t pack_spares_goal = 0, pack_spares_held = 0;
+std::uint32_t spare_slab = NoSlab;
+std::size_t spare_used = 0;
+thread_local bool pack_spare_allowed = false;
+
+void FillPackSpares() noexcept {
+    while (pack_spares_held < pack_spares_goal) {
+        std::int64_t block = -1;
+        if (eden_direct_guest(SparseSlot, SparseSlot, 12, &block) != 0) break;
+        pack_spares[pack_spares_held++] = block;
+        guest_committed.fetch_add(SparseSlot, std::memory_order_relaxed);
+    }
+}
+
+void EmptyPackSpares() noexcept {
+    pack_spares_goal = 0;
+    while (pack_spares_held != 0) {
+        const auto block = pack_spares[--pack_spares_held];
+        if (sceKernelReleaseDirectMemory(block, SparseSlot) != 0) std::abort();
+        guest_committed.fetch_sub(SparseSlot, std::memory_order_relaxed);
+    }
+}
+
+class AllowPackSpare {
+public:
+    AllowPackSpare() noexcept : previous{pack_spare_allowed} { pack_spare_allowed = true; }
+    ~AllowPackSpare() { pack_spare_allowed = previous; }
+    AllowPackSpare(const AllowPackSpare&) = delete;
+    AllowPackSpare& operator=(const AllowPackSpare&) = delete;
+private:
+    bool previous;
+};
+
 // The session's end (every copy dropped, no thread left to pack): the open slab is closed, and a slab
 // still held is counted and given back.
 void ClosePackStore() noexcept {
@@ -750,6 +844,12 @@ void ClosePackStore() noexcept {
     open_used = 0;
     if (closed != NoSlab && pack_slabs[closed].live.fetch_sub(SlabOpen, std::memory_order_acq_rel) == SlabOpen)
         ReleaseSlab(closed);
+    const std::uint32_t spare_closed = spare_slab;
+    spare_slab = NoSlab;
+    spare_used = 0;
+    if (spare_closed != NoSlab &&
+        pack_slabs[spare_closed].live.fetch_sub(SlabOpen, std::memory_order_acq_rel) == SlabOpen)
+        ReleaseSlab(spare_closed);
     std::size_t left = 0;
     for (std::uint32_t i = 0; i < PackSlabs; ++i)
         if (pack_slabs[i].used.load(std::memory_order_acquire)) {
@@ -1170,10 +1270,77 @@ bool PackInPlace() noexcept {
 // The packing buffer (2 MiB of flexible memory), one for PackOut and EDEN_UP_PACK_SHARED's PackShared:
 // both run under swap_out_mutex (the self-test packs before the swapper starts).
 char pack_buffer[LZ4_COMPRESSBOUND(SparseSlot)];
+enum class SparePlacement { Unavailable, NoView, Stored };
+
+SparePlacement PackIntoSpare(SparseRange& range, std::size_t slot, const char* packed,
+                             std::uint32_t size, std::uint64_t start) noexcept {
+    if (!pack_spare_allowed || pack_spares_goal == 0) return SparePlacement::Unavailable;
+    const std::size_t needed = CopyBytes(size);
+    const bool room = spare_slab != NoSlab && spare_used + needed <= SparseSlot;
+    const auto entry = room ? spare_slab : pack_spares_held != 0 ? FreeSlabEntry() : NoSlab;
+    if (entry == NoSlab) return SparePlacement::Unavailable;
+
+    const auto destination = room ? pack_slabs[entry].physical.load(std::memory_order_relaxed)
+                                  : pack_spares[pack_spares_held - 1];
+    void* view = reinterpret_cast<void*>(slot_view_hint.load(std::memory_order_relaxed));
+    if (sceKernelMapDirectMemory(&view, SparseSlot, PROT_READ | PROT_WRITE, 0, destination, SparseSlot) != 0)
+        return SparePlacement::NoView;
+
+    const auto at = SlotAddress(range, slot);
+    const auto whole = range.physical[slot];
+    if (munmap(reinterpret_cast<void*>(at), SparseSlot) != 0) std::abort();
+    void* again = reinterpret_cast<void*>(at);
+    if (sceKernelReserveVirtualRange(&again, SparseSlot, MAP_FIXED, SparseSlot) != 0 ||
+        again != reinterpret_cast<void*>(at)) std::abort();
+
+    const bool refilled = !room || pack_spares_held < pack_spares_goal;
+    std::size_t returned = 0;
+    if (!room) {
+        // Transfer the source directly to the bank. It was never given to the
+        // general pool, and cannot be taken by a different allocator.
+        pack_spares[pack_spares_held - 1] = whole;
+        if (OpenPackSlab(entry, destination, spare_slab, spare_used)) returned += SparseSlot;
+        guest_committed.fetch_sub(SparseSlot, std::memory_order_relaxed);
+        pack_counters.from_pool.fetch_add(1, std::memory_order_relaxed);
+    } else if (refilled) {
+        pack_spares[pack_spares_held++] = whole;
+    }
+
+    const auto offset = spare_used;
+    spare_used += needed;
+    pack_slabs[entry].live.fetch_add(1, std::memory_order_relaxed);
+    pack_slabs[entry].bytes.fetch_add(static_cast<std::uint32_t>(needed), std::memory_order_relaxed);
+    std::memcpy(static_cast<char*>(view) + offset, packed, size);
+    if (munmap(view, SparseSlot) != 0) std::abort();
+
+    if (!refilled) {
+        if (sceKernelReleaseDirectMemory(whole, SparseSlot) != 0) std::abort();
+        guest_committed.fetch_sub(SparseSlot, std::memory_order_relaxed);
+        returned += SparseSlot;
+    }
+    pack_shared_given = returned;
+    if (pack_failure_audit) {
+        ++pack_failure_audit->spare_uses;
+        pack_failure_audit->spare_taken += !room;
+        pack_failure_audit->spare_refilled += refilled;
+    }
+
+    range.physical[slot] = StorePlace(entry, offset);
+    range.swap[slot] = size;
+    pack_store_bytes.fetch_add(size, std::memory_order_relaxed);
+    pack_store_copies.fetch_add(1, std::memory_order_relaxed);
+    pack_counters.packed.fetch_add(1, std::memory_order_relaxed);
+    swap_counters.out.fetch_add(1, std::memory_order_relaxed);
+    swap_counters.out_ns.fetch_add(NowNs() - start, std::memory_order_relaxed);
+    UnlockSlot(range, slot, SlotOut);
+    return SparePlacement::Stored;
+}
+
 bool PackOut(SparseRange& range, std::size_t slot) noexcept {
     auto& packed = pack_buffer;
     LockSlot(range, slot);
     if (SlotState(range, slot) != SlotProbe) {
+        NotePackFailure(PackFailure::StateChanged);
         UnlockSlot(range, slot, SlotState(range, slot));
         return false;
     }
@@ -1194,8 +1361,10 @@ bool PackOut(SparseRange& range, std::size_t slot) noexcept {
                       : pack_pool_first.load(std::memory_order_relaxed) ? Mode::PoolFirst : Mode::InPlace;
     // A block for the packed bytes, with a view to write them through. Nothing is held on a refusal.
     bool have_block = false;
+    bool destination_allocated = false;
     if (Eden::PackPlace::AsksPoolFirst(worth, mode)) {
         if (eden_direct_guest(kept * FinePage, FinePage, 12, &block) == 0) {
+            destination_allocated = true;
             have_block = sceKernelMapDirectMemory(&view, kept * FinePage, PROT_READ | PROT_WRITE, 0, block, FinePage) == 0;
             if (!have_block) {
                 (void)sceKernelReleaseDirectMemory(block, kept * FinePage);
@@ -1203,6 +1372,11 @@ bool PackOut(SparseRange& range, std::size_t slot) noexcept {
             }
         }
         if (!have_block) block = -1;
+    }
+    if (worth && !destination_allocated && Eden::PackPlace::AsksPoolFirst(worth, mode)) {
+        const auto spare = PackIntoSpare(range, slot, packed, static_cast<std::uint32_t>(size), start);
+        if (spare == SparePlacement::Stored) return true;
+        destination_allocated = spare == SparePlacement::NoView;
     }
     const Place place = Eden::PackPlace::Choose(worth, mode, have_block);
     if (place == Place::InPlace) {
@@ -1219,7 +1393,7 @@ bool PackOut(SparseRange& range, std::size_t slot) noexcept {
             if (mprotect(reinterpret_cast<void*>(at), SparseSlot, PROT_NONE) != 0) std::abort();
             range.swap[slot] = swap_tick.load(std::memory_order_relaxed);
             pack_tail_refused.fetch_add(1, std::memory_order_relaxed);
-            swap_counters.failures.fetch_add(1, std::memory_order_relaxed);
+            CountPackFailure(PackFailure::TailRelease);
             UnlockSlot(range, slot, SlotProbe);
             return false;
         }
@@ -1238,7 +1412,12 @@ bool PackOut(SparseRange& range, std::size_t slot) noexcept {
     if (place != Place::OwnBlock) {
         if (mprotect(reinterpret_cast<void*>(at), SparseSlot, PROT_NONE) != 0) std::abort();
         range.swap[slot] = swap_tick.load(std::memory_order_relaxed);
-        (worth ? swap_counters.failures : pack_not_worth).fetch_add(1, std::memory_order_relaxed);
+        if (worth) {
+            CountPackFailure(destination_allocated ? PackFailure::NoView : PackFailure::NoDestination);
+        } else {
+            NotePackFailure(PackFailure::NotWorth);
+            pack_not_worth.fetch_add(1, std::memory_order_relaxed);
+        }
         UnlockSlot(range, slot, SlotProbe);
         return false;
     }
@@ -1289,7 +1468,7 @@ bool UnpackIn(SparseRange& range, std::size_t slot, std::int64_t given = -1) noe
     }
     if (!ok || !MapSlot(SlotAddress(range, slot), PROT_READ | PROT_WRITE, physical)) {
         (void)sceKernelReleaseDirectMemory(physical, SparseSlot);
-        swap_counters.failures.fetch_add(1, std::memory_order_relaxed);
+        CountPackFailure(PackFailure::Unpack);
         Note(ok ? "EDEN_SWAP a packed slot could not be mapped again\n" : "EDEN_SWAP a packed slot could not be unpacked\n");
         errno = saved;
         return false;
@@ -1319,6 +1498,7 @@ bool PackShared(SparseRange& range, std::size_t slot) noexcept {
     pack_shared_given = 0;
     LockSlot(range, slot);
     if (SlotState(range, slot) != SlotProbe) {
+        NotePackFailure(PackFailure::StateChanged);
         UnlockSlot(range, slot, SlotState(range, slot));
         return false;
     }
@@ -1343,10 +1523,11 @@ bool PackShared(SparseRange& range, std::size_t slot) noexcept {
         if (mprotect(reinterpret_cast<void*>(at), SparseSlot, PROT_NONE) != 0) std::abort();
         range.swap[slot] = now;
         if (!worth) {
+            NotePackFailure(PackFailure::NotWorth);
             pack_not_worth.fetch_add(1, std::memory_order_relaxed);
             PackSkip(slot, now);
         } else {
-            swap_counters.failures.fetch_add(1, std::memory_order_relaxed);
+            CountPackFailure(!room && entry == NoSlab ? PackFailure::NoDestination : PackFailure::NoView);
         }
         UnlockSlot(range, slot, SlotProbe);
         return false;
@@ -1413,7 +1594,7 @@ bool UnpackShared(SparseRange& range, std::size_t slot, std::int64_t given = -1)
     }
     if (!ok || !MapSlot(SlotAddress(range, slot), PROT_READ | PROT_WRITE, physical)) {
         (void)sceKernelReleaseDirectMemory(physical, SparseSlot);
-        swap_counters.failures.fetch_add(1, std::memory_order_relaxed);
+        CountPackFailure(PackFailure::Unpack);
         Note(ok ? "EDEN_UP_PACK a slot in the store could not be mapped again\n"
                 : "EDEN_UP_PACK a slot in the store could not be unpacked\n");
         errno = saved;
@@ -1462,7 +1643,7 @@ bool SwapIn(SparseRange& range, std::size_t slot, std::int64_t given = -1) noexc
     if (munmap(view, SparseSlot) != 0) std::abort();
     if (!read || !MapSlot(SlotAddress(range, slot), PROT_READ | PROT_WRITE, physical)) {
         (void)sceKernelReleaseDirectMemory(physical, SparseSlot);
-        swap_counters.failures.fetch_add(1, std::memory_order_relaxed);
+        CountPackFailure(PackFailure::Unpack);
         Note(read ? "EDEN_SWAP a slot could not be mapped again\n" : "EDEN_SWAP a slot could not be read back from the file\n");
         errno = saved;
         return false;
@@ -3420,7 +3601,9 @@ bool SwapOut(SparseRange& range, std::size_t slot) noexcept {
 #endif
     LockSlot(range, slot);
     std::uint32_t place = 0;
-    if (SlotState(range, slot) != SlotProbe || !TakeSwapPlace(&place)) {
+    const bool probe = SlotState(range, slot) == SlotProbe;
+    if (!probe || !TakeSwapPlace(&place)) {
+        NotePackFailure(probe ? PackFailure::NoFileSlot : PackFailure::StateChanged);
         UnlockSlot(range, slot, SlotState(range, slot));
         return false;
     }
@@ -3430,7 +3613,7 @@ bool SwapOut(SparseRange& range, std::size_t slot) noexcept {
     if (!SwapWrite(reinterpret_cast<const void*>(at), place)) {
         if (mprotect(reinterpret_cast<void*>(at), SparseSlot, PROT_NONE) != 0) std::abort();
         GiveSwapPlace(place);
-        swap_counters.failures.fetch_add(1, std::memory_order_relaxed);
+        CountPackFailure(PackFailure::FileRefused);
         UnlockSlot(range, slot, SlotProbe);
         return false;
     }
@@ -3795,26 +3978,55 @@ std::size_t PackOnRefusal(SparseRange& range, std::size_t want) noexcept {
         candidates[count++] = group << 62 | (order & ((std::uint64_t{1} << 48) - 1)) << 14 | slot;
     }
     std::sort(candidates, candidates + count);
-    const std::size_t most_tries = 3 * (want / SparseSlot) + 8;
+    // Fit changes the stopping target, not the search depth. Packing several
+    // slots can leave the pool no freer if their packed pages need a new slab.
+    const auto& refusal = ::Eden::RefusalTrace::active;
+    const std::size_t search_bytes = refusal.fit_pack
+        ? (std::max)(want, PackRefusalLarge) : want;
+    const std::size_t most_tries = 3 * (search_bytes / SparseSlot) + 8;
     std::size_t freed = 0, went = 0, tried = 0, written = 0;
+    unsigned failure_streak = 0;
+    const char* stop = "candidates_exhausted";
+    PackFailureAudit audit{};
+    const PackFailureScope observe{refusal.scan ? &audit : nullptr};
+    const AllowPackSpare allow_spare{};
     const std::uint64_t failed = swap_counters.failures.load(std::memory_order_relaxed);
     for (std::size_t i = 0; i < count; ++i) {
-        if (freed >= want || went >= 256 || tried >= most_tries) break;
         const std::size_t slot = static_cast<std::size_t>(candidates[i] & 0x3fff);
         const bool own = (candidates[i] >> 62) == 2;
-        // Locked now: given back and written meanwhile, its write may wait up to 2 s for a block.
         if (range.state[slot].load(std::memory_order_relaxed) & SlotLock) continue;
-        if (own && !ArmSlot(range, slot, true)) continue; // touched or changed meanwhile
+        if (own && !ArmSlot(range, slot, true)) continue;
         ++tried;
         std::size_t given = 0;
+        audit.slot_failed = false;
         if (PackOutAny(range, slot, &given)) {
+            failure_streak = 0;
             ++went;
             freed += given;
+            if (pack_spares_held < pack_spares_goal && freed >= SparseSlot) {
+                const auto before = pack_spares_held;
+                while (pack_spares_held < pack_spares_goal && freed >= SparseSlot) {
+                    std::int64_t block = -1;
+                    if (eden_direct_guest(SparseSlot, SparseSlot, 12, &block) != 0) break;
+                    pack_spares[pack_spares_held++] = block;
+                    guest_committed.fetch_add(SparseSlot, std::memory_order_relaxed);
+                    freed -= SparseSlot;
+                }
+                audit.spare_refilled += pack_spares_held - before;
+            }
             written += own ? 1 : 0;
-        } else if (swap_counters.failures.load(std::memory_order_relaxed) != failed) {
-            break; // no view or block now, or the file refused
+        } else if (refusal.fit_pack ? audit.slot_failed && ++failure_streak >= 3
+                                   : swap_counters.failures.load(std::memory_order_relaxed) != failed) {
+            stop = refusal.fit_pack ? "three_failed_slots" : "failure_counter_changed";
+            break;
+        }
+        if (freed >= want || went >= 256 || tried >= most_tries) {
+            stop = freed >= want ? "target_reached" : went >= 256 ? "slot_cap" : "try_limit";
+            break;
         }
     }
+    const auto global_failures = swap_counters.failures.load(std::memory_order_relaxed) - failed;
+    const auto other_failures = global_failures > audit.local ? global_failures - audit.local : 0;
     const std::uint64_t took = NowNs() - start;
     pack_counters.refusals.fetch_add(1, std::memory_order_relaxed);
     pack_counters.refusal_out.fetch_add(went, std::memory_order_relaxed);
@@ -3830,6 +4042,10 @@ std::size_t PackOnRefusal(SparseRange& range, std::size_t want) noexcept {
                                      "%zu tried, %llu ms\n",
                                      want >> 20, freed >> 20, went, written, tried, (unsigned long long)(took / 1000000));
     if (length > 0) Report(line);
+    if (refusal.scan) {
+        *refusal.scan = {tried, went, most_tries, audit.reasons, audit.local, other_failures,
+                         stop, audit.spare_uses, audit.spare_taken, audit.spare_refilled};
+    }
     return freed;
 }
 
@@ -5388,6 +5604,23 @@ void ServiceStart(SparseRange& range) noexcept {
     pack_tail_refused.store(0, std::memory_order_relaxed);
     pack_not_worth.store(0, std::memory_order_relaxed);
     ReadPackSwitches(); // EDEN_UP_PACK_* (the mode is final now)
+#ifdef EDEN_SWAP_LZ4
+    if (const char* value = std::getenv("EDEN_UP_PACK_SPARE_BLOCKS");
+        value && swap_mode.load(std::memory_order_relaxed) == 3) {
+        char* end = nullptr;
+        const auto requested = value[0] >= '0' && value[0] <= '9' ? std::strtoul(value, &end, 10) : 0;
+        if (end && *end == '\0' && requested != 0) {
+            const std::lock_guard lock{swap_out_mutex};
+            pack_spares_goal = std::min<std::size_t>(requested, PackSpareMaximum);
+            FillPackSpares();
+            char spare_line[128];
+            std::snprintf(spare_line, sizeof(spare_line),
+                          "EDEN_UP_PACK_SPARE_BLOCKS target=%zu held=%zu block_bytes=%zu\n",
+                          pack_spares_goal, pack_spares_held, SparseSlot);
+            Report(spare_line);
+        }
+    }
+#endif
     ReadGpuReadSwitches(); // 0900 EDEN_UP_GPU_READ_THROUGH, EDEN_UP_FAULT_* (the swap file is open now)
     ReadWaitReclaimSwitches(); // T181a EDEN_UP_WAIT_RECLAIM (off: one getenv; its thread only when on)
     if (swap_mode.load(std::memory_order_relaxed) != 0) {
@@ -5442,6 +5675,10 @@ void ServiceStop(SparseRange& range) noexcept {
     EmptyReserve();
     table_reserve_target.store(0, std::memory_order_relaxed); // T178b: off until the next start reads it again
     EmptyTableReserve();                                        // (0 held when off)
+    {
+        const std::lock_guard lock{swap_out_mutex};
+        EmptyPackSpares();
+    }
     CloseSwapFile();
 #endif
 }
@@ -5472,7 +5709,7 @@ void ReleaseServiceBlocks(SparseRange& range) noexcept {
         if (state == SlotOwn || state == SlotProbe) guest_committed.fetch_sub(SparseSlot, std::memory_order_relaxed);
         range.owned[slot].store(false, std::memory_order_relaxed);
     }
-    if (range.guest && pack_shared.load(std::memory_order_relaxed)) ClosePackStore(); // every copy is gone now
+    if (range.guest && (pack_shared.load(std::memory_order_relaxed) || spare_slab != NoSlab)) ClosePackStore(); // every copy is gone now
 #else
     const std::size_t slots = (range.end - range.begin.load(std::memory_order_relaxed)) / SparseSlot;
     for (std::size_t slot = 0; slot < slots; ++slot) {
@@ -5577,7 +5814,7 @@ extern "C" std::size_t eden_guest_memory_reclaim(std::size_t want) noexcept {
     static const bool enabled = std::getenv("EDEN_GUEST_SWAP_RECLAIM") != nullptr && std::getenv("EDEN_GUEST_SWAP_RECLAIM")[0] == '1';
     const int mode = swap_mode.load(std::memory_order_relaxed);
     SparseRange* const range = service_range.load(std::memory_order_acquire);
-    if (pack_on_refusal.load(std::memory_order_relaxed) && want >= PackRefusalLarge && (mode == 2 || mode == 3) &&
+    if (pack_on_refusal.load(std::memory_order_relaxed) && (want >= PackRefusalLarge || ::Eden::RefusalTrace::active.fit_pack) && (mode == 2 || mode == 3) &&
         range != nullptr && range->state != nullptr)
         return PackOnRefusal(*range, want);
     if (!enabled || (mode != 2 && mode != 3) || range == nullptr || range->state == nullptr) return 0;
@@ -5633,7 +5870,7 @@ extern "C" std::size_t eden_guest_memory_reclaim_bounded(std::size_t want, int v
     static const bool enabled = std::getenv("EDEN_GUEST_SWAP_RECLAIM") != nullptr && std::getenv("EDEN_GUEST_SWAP_RECLAIM")[0] == '1';
     const int mode = swap_mode.load(std::memory_order_relaxed);
     SparseRange* const range = service_range.load(std::memory_order_acquire);
-    if (pack_on_refusal.load(std::memory_order_relaxed) && want >= PackRefusalLarge && (mode == 2 || mode == 3) &&
+    if (pack_on_refusal.load(std::memory_order_relaxed) && (want >= PackRefusalLarge || ::Eden::RefusalTrace::active.fit_pack) && (mode == 2 || mode == 3) &&
         range != nullptr && range->state != nullptr)
         return PackOnRefusal(*range, want);
     if (!enabled || (mode != 2 && mode != 3) || range == nullptr || range->state == nullptr) return 0;

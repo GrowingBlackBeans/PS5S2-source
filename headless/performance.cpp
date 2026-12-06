@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "refusal_trace.h"
+#include "refusal_fit.h"
 #include "performance.h"
 #include "memory_wait.h"
 #include "crash_report.h"
@@ -2394,6 +2396,30 @@ extern "C" int eden_heap_hold_begin(void) __attribute__((weak));
 // at its floor of 64 MiB that nothing here could reach.
 extern "C" std::size_t eden_guest_memory_reclaim_bounded(std::size_t want, int verify) __attribute__((weak));
 extern "C" std::size_t eden_guest_reserve_lend_quiet(std::size_t bytes, std::size_t below_floor) __attribute__((weak));
+// The isolated RADV archive calls this symbol across object files for both BOs
+// and command streams. Keep the second recovery within the same allocation.
+struct radv_ps5_memory;
+extern "C" bool __real_eden_radv_private_radv_ps5_memory_alloc(
+    std::uint64_t bytes, std::uint64_t alignment, bool window32, radv_ps5_memory* out);
+extern "C" bool __wrap_eden_radv_private_radv_ps5_memory_alloc(
+    std::uint64_t bytes, std::uint64_t alignment, bool window32, radv_ps5_memory* out) {
+    if (window32 || !Eden::RefusalFit::Enabled()) {
+        return __real_eden_radv_private_radv_ps5_memory_alloc(bytes, alignment, window32, out);
+    }
+    Eden::RefusalFit::Attempt attempt{};
+    const Eden::RefusalFit::AttemptScope scope{attempt};
+    if (__real_eden_radv_private_radv_ps5_memory_alloc(bytes, alignment, window32, out)) {
+        return true;
+    }
+    if (!attempt.packed_small) {
+        return false;
+    }
+    // The original RADV retry could not place the block. A fresh allocation attempt
+    // can succeed if memory became available; only a new refusal reaches our 64 MiB ask.
+    attempt.follow_up = true;
+    return __real_eden_radv_private_radv_ps5_memory_alloc(bytes, alignment, window32, out);
+}
+
 extern "C" std::uint64_t eden_radv_out_of_memory(std::uint64_t bytes) {
     static std::mutex one_at_a_time;
     const std::lock_guard lock{one_at_a_time};
@@ -2401,7 +2427,8 @@ extern "C" std::uint64_t eden_radv_out_of_memory(std::uint64_t bytes) {
     // Live, read once per call (not a hot path); 0 is the code as it was.
     const std::uint64_t lend =
         static_cast<std::uint64_t>(::Common::LiveSwitch::Value<::Common::LiveSwitch::Id::RadvOomLend>());
-    const std::uint64_t want = std::clamp<std::uint64_t>(bytes * 4, std::uint64_t{64} << 20, std::uint64_t{512} << 20);
+    const std::uint64_t want = std::clamp<std::uint64_t>((std::min)(bytes, std::uint64_t{128} << 20) * 4,
+                                                         std::uint64_t{64} << 20, std::uint64_t{512} << 20);
     // EDEN_UP_HEAP_HOLD_AT_LOAD (heap_arenas.inc): a refused request of 64 MiB or more is an area's big
     // image, which comes before the texture cache's burst; the heap's pieces stay from here on (the trim
     // below gives nothing back while the hold runs). run1399: 304,132 KiB refused, the heap's 32 MiB given
@@ -2410,13 +2437,34 @@ extern "C" std::uint64_t eden_radv_out_of_memory(std::uint64_t bytes) {
         std::fprintf(stderr, "EDEN_UP_HEAP_HOLD begun: the driver was refused %llu MiB; the heap keeps its pieces\n",
                      static_cast<unsigned long long>(bytes >> 20));
     std::uint64_t freed = Eden::Performance::TrimHeap("the driver found no memory");
-    if (lend != 0 && eden_guest_memory_reclaim_bounded) {
-        static const bool verify = Common::PeSwitch("EDEN_UP_RADV_OOM_LEND_VERIFY");
-        if (freed < bytes)
-            freed += eden_guest_memory_reclaim_bounded(static_cast<std::size_t>(want), verify ? 1 : 0);
-    } else if (freed < bytes && eden_guest_memory_reclaim) {
-        freed += eden_guest_memory_reclaim(static_cast<std::size_t>(want));
+    Eden::RefusalTrace::PackScan scan{};
+    auto refusal = Eden::RefusalTrace::Refused(bytes, "radv", "driver_block");
+    refusal.scan = &scan;
+    auto* const attempt = Eden::RefusalFit::current;
+    const bool fit = attempt && refusal.refused_bytes != 0;
+    refusal.fit_pack = fit;
+    refusal.follow_up = fit && attempt->follow_up;
+    const auto target = fit ? (refusal.follow_up ? Eden::RefusalFit::FollowUpBytes
+                                                  : Eden::RefusalFit::RoundedAsk(bytes))
+                            : want;
+    const bool bounded = lend != 0 && eden_guest_memory_reclaim_bounded;
+    const auto asked = freed < bytes && (bounded || eden_guest_memory_reclaim) ? target : 0;
+    const auto pack_start = Eden::RefusalTrace::NowNs();
+    std::uint64_t reclaimed = 0;
+    if (asked != 0) {
+        const Eden::RefusalTrace::Scope scope{refusal};
+        if (bounded) {
+            static const bool verify = Common::PeSwitch("EDEN_UP_RADV_OOM_LEND_VERIFY");
+            reclaimed = eden_guest_memory_reclaim_bounded(static_cast<std::size_t>(asked), verify ? 1 : 0);
+        } else {
+            reclaimed = eden_guest_memory_reclaim(static_cast<std::size_t>(asked));
+        }
+        if (fit && !refusal.follow_up && asked < Eden::RefusalFit::FollowUpBytes) {
+            attempt->packed_small = true;
+        }
+        freed += reclaimed;
     }
+    Eden::RefusalTrace::LogAttempt(refusal, asked, reclaimed, pack_start, Eden::RefusalTrace::NowNs());
     // The driver asks once more, for one range of `bytes` or in 2 MiB pieces: the asked size rounded up
     // to 2 MiB and one block more, less what already went back.
     std::uint64_t lent = 0;

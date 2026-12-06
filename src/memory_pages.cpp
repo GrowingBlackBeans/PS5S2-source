@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../headless/refusal_trace.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
