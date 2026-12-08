@@ -690,6 +690,38 @@ void ReportOwnThread(const char* name) {
     last_mono = mono;
 }
 
+// GrowingBlackBeans, a186-gbb5 (8 Dec 2026; register rows F3 and F5, phase 6 gap 1).
+// EDEN_UP_GPU_THREAD_CPU=1 (exactly "1"; unset or anything else: off, one test of a static): the
+// GPU threads' own CPU time, which ReportOwnThread prints only for the presenting thread. A thread
+// can read only its own CPU clock on this firmware, so each of the three loops that matter calls
+// this (the front "GPU" in gpu_thread.cpp, "GPUBack" in GpuSplit::BackLoop, "VulkanWorker" in
+// Scheduler::WorkerThread), and the calling thread prints at most every 5 s on stdout (heap.log):
+//   EDEN_UP_GPU_THREAD_CPU name=<thread> cpu_ms=<its CPU time> wall_ms=<since its last line> calls=<n>
+// cpu_ms is -1 when the firmware's own-clock check failed (EDEN_PERF_OWNER_CLOCK_CHECK). A thread
+// that waits a long time prints when it next runs, so wall_ms can be longer than 5 s. The first call
+// of each thread prints "on" once. On: one monotonic clock read per loop pass.
+extern "C" void eden_thread_cpu_tick(const char* name) {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_UP_GPU_THREAD_CPU");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    if (!on) return;
+    thread_local long long last_cpu = 0, last_mono = 0, calls = 0;
+    ++calls;
+    const long long mono = ClockNs(CLOCK_MONOTONIC);
+    if (last_mono != 0 && mono - last_mono < 5'000'000'000LL) return;
+    const long long cpu = owner_cpu_clock_valid ? ClockNs(CLOCK_THREAD_CPUTIME_ID) : -1;
+    if (last_mono == 0)
+        std::printf("EDEN_UP_GPU_THREAD_CPU on: name=%s (every 5 s on this thread)\n", name);
+    else
+        std::printf("EDEN_UP_GPU_THREAD_CPU name=%s cpu_ms=%lld wall_ms=%lld calls=%lld\n", name,
+                    cpu < 0 || last_cpu < 0 ? -1LL : (cpu - last_cpu) / 1000000LL,
+                    (mono - last_mono) / 1000000LL, calls);
+    last_cpu = cpu;
+    last_mono = mono;
+    calls = 0;
+}
+
 void SetSecondaryPlacement(bool enabled) {
 #ifdef PS5_NATIVE
     placement_secondary.store(enabled, std::memory_order_relaxed);

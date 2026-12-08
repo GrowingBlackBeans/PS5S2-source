@@ -1,0 +1,213 @@
+From: GrowingBlackBeans
+Subject: [PATCH] a186-gbb5 instruments (8 Dec 2026), each off unless set: EDEN_UP_GPU_THREAD_CPU=1 (the GPU threads own CPU time, with headless/performance.cpp), EDEN_UP_UPLOAD_BYTES=1 (buffer upload bytes every 5 s), EDEN_UP_MEM_MAP_EVERY_S=<s> (VMA, its separate pools and the heap pages by fill on a clock, maps for the first EDEN_UP_MEM_MAP_EVERY_MAX)
+
+--- a/src/video_core/gpu_thread.cpp
++++ b/src/video_core/gpu_thread.cpp
+@@ -26,6 +26,8 @@
+ #include "video_core/nx2_profile.h"
+ #include "video_core/host1x/host1x.h"
+ #include "video_core/renderer_base.h"
++// a186-gbb5 (GrowingBlackBeans, 8 Dec 2026): EDEN_UP_GPU_THREAD_CPU, headless/performance.cpp.
++extern "C" void eden_thread_cpu_tick(const char* name) __attribute__((weak));
+ 
+ namespace VideoCommon::GPUThread {
+ 
+@@ -133,6 +135,7 @@
+         static const bool progress_fix = PendingProgressFix();
+         while (!stop_token.stop_requested()) {
+             Profile::Report();
++            if (eden_thread_cpu_tick) eden_thread_cpu_tick("GPU"); // a186-gbb5
+             split.MaybeStart(system);
+             if (scheduler.HasPendingChannels()) {
+                 // Suspended channels wait on semaphores the CPU releases: poll them meanwhile.
+--- a/src/video_core/gpu_split.cpp
++++ b/src/video_core/gpu_split.cpp
+@@ -36,6 +36,8 @@
+ #include "video_core/submit_stats.h"
+ #include "video_core/ubo_ahead.h"
+ #include "video_core/ubo_snapshot.h"
++// a186-gbb5 (GrowingBlackBeans, 8 Dec 2026): EDEN_UP_GPU_THREAD_CPU, headless/performance.cpp.
++extern "C" void eden_thread_cpu_tick(const char* name) __attribute__((weak));
+ 
+ namespace VideoCommon {
+ 
+@@ -1449,6 +1451,7 @@
+     u64 read_position = 0;
+     while (!stop_token.stop_requested()) {
+         Nx2Profile::Report("GPU back thread");
++        if (eden_thread_cpu_tick) eden_thread_cpu_tick("GPUBack"); // a186-gbb5
+         u64 available = published.load(std::memory_order_acquire);
+         if (available == read_position) {
+             if (listwait && gap_start == 0) [[unlikely]] {
+--- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -37,6 +37,8 @@
+ #include "video_core/renderer_vulkan/vk_texture_cache.h"
+ #include "video_core/vulkan_common/vulkan_device.h"
+ #include "video_core/vulkan_common/vulkan_wrapper.h"
++// a186-gbb5 (GrowingBlackBeans, 8 Dec 2026): EDEN_UP_GPU_THREAD_CPU, headless/performance.cpp.
++extern "C" void eden_thread_cpu_tick(const char* name) __attribute__((weak));
+ 
+ // The driver's stall dump on request: the app defines this (headless/crash_report.cpp) and RADV
+ // sets it with EDEN_NX2_RADV_STALL_DUMP=1. Weak, for a link without that app.
+@@ -819,6 +821,7 @@
+     }};
+ 
+     while (!stop_token.stop_requested()) {
++        if (eden_thread_cpu_tick) eden_thread_cpu_tick("VulkanWorker"); // a186-gbb5
+         std::unique_ptr<CommandChunk> work;
+ 
+         {
+--- a/src/video_core/buffer_cache/buffer_cache.h
++++ b/src/video_core/buffer_cache/buffer_cache.h
+@@ -5614,6 +5614,41 @@
+             Nx2BankHashForget(buffer.CpuAddr() + copy.dst_offset, copy.size);
+         }
+     }
++    // a186-gbb5 (GrowingBlackBeans, 8 Dec 2026; register row S5, phase 6 gap 6): EDEN_UP_UPLOAD_BYTES=1
++    // (exactly "1"; off: one test of a static). How many bytes the buffer cache copies from guest
++    // memory to the GPU's buffers (every path passes here: mapped staging, in pieces, immediate), so
++    // the cost of the double copy (guest -> staging -> device) is known before reading in place (S5).
++    // At most every 5 s, on stderr, from the thread that uploads:
++    //   EDEN_UP_UPLOAD_BYTES window_ms=<since the last line> calls=<n> copies=<n> bytes=<n>
++    //     largest=<bytes, the largest single call> mapped=<1: staging path, 0: immediate>
++    static const bool upload_bytes_on = Common::PeSwitch("EDEN_UP_UPLOAD_BYTES");
++    if (upload_bytes_on) [[unlikely]] {
++        static u64 calls = 0, n_copies = 0, bytes = 0, largest = 0;
++        static std::chrono::steady_clock::time_point since{};
++        const auto now = std::chrono::steady_clock::now();
++        if (since == std::chrono::steady_clock::time_point{}) {
++            since = now;
++            std::fprintf(stderr, "EDEN_UP_UPLOAD_BYTES on: every 5 s\n");
++        }
++        ++calls;
++        n_copies += copies.size();
++        bytes += total_size_bytes;
++        largest = (std::max)(largest, total_size_bytes);
++        if (now - since >= std::chrono::seconds(5)) {
++            std::fprintf(stderr,
++                         "EDEN_UP_UPLOAD_BYTES window_ms=%lld calls=%llu copies=%llu bytes=%llu "
++                         "largest=%llu mapped=%d\n",
++                         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
++                             now - since).count()),
++                         static_cast<unsigned long long>(calls),
++                         static_cast<unsigned long long>(n_copies),
++                         static_cast<unsigned long long>(bytes),
++                         static_cast<unsigned long long>(largest),
++                         USE_MEMORY_MAPS_FOR_UPLOADS ? 1 : 0);
++            calls = n_copies = bytes = largest = 0;
++            since = now;
++        }
++    }
+     if constexpr (USE_MEMORY_MAPS_FOR_UPLOADS) {
+         MappedUploadMemory(buffer, total_size_bytes, copies);
+     } else {
+--- a/src/video_core/memory_census.h
++++ b/src/video_core/memory_census.h
+@@ -63,6 +63,8 @@
+     __attribute__((weak));
+ extern "C" void eden_heap_page_usage(std::size_t* free_pages, std::size_t* idle_arenas,
+                                      std::size_t* live) __attribute__((weak));
++// a186-gbb5: the heap's 2 MiB pages by fill, one line of text (EDEN_UP_MEM_MAP_EVERY_S).
++extern "C" void eden_heap_page_map(char* out, std::size_t room) __attribute__((weak));
+ // src/guest_memory_service.inc: the guest's reserve, and its full report (EDEN_CRAM, EDEN_SWAP).
+ extern "C" void eden_guest_memory_reserve(std::size_t* held, std::size_t* target)
+     __attribute__((weak));
+--- a/src/video_core/renderer_vulkan/vk_texture_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_texture_cache.cpp
+@@ -3534,6 +3534,95 @@
+ #endif
+         }
+     }
++    // a186-gbb5 (GrowingBlackBeans, 8 Dec 2026; register row S1, phase 6 gap 8).
++    // EDEN_UP_MEM_MAP_EVERY_S=<s> (digits, 1 to 3600; unset, 0 or anything else: off, one test of a
++    // static). The two maps above are written only at moments of their own choosing (at most 3 a
++    // session), and the maps on disk say the large slack sits in the buffer cache's own pool
++    // (DeviceBuffers, 16 MiB blocks), held open by small buffers, in cold and arm starts only
++    // (eglog/vmamap.py, 8 Dec). This writes the same picture on a clock, so a warm control shows how
++    // that slack and the heap's pinned pages grow and shrink from the load on. Every <s> seconds of
++    // census answers, one stderr line:
++    //   EDEN_UP_MEM_MAP_EVERY <n>: vma blocks <MiB>, used <MiB>, slack <MiB>; separate pools
++    //   (MiB blocks/used/slack): buffers <b/u/s>, sparse pages <b/u/s>, trimmed images <b/u/s>;
++    //   heap <space pages ... ; arena pages ...> (pages/MiB live by fill: empty, under 5%, 5-25%,
++    //   25-50%, 50-90%, 90%+; headless/heap_arenas.inc eden_heap_page_map)
++    // and, for the first EDEN_UP_MEM_MAP_EVERY_MAX (1 to 100; unset or 0: 12) lines, the allocator's
++    // detailed map (eden_vma_probe, tag 800100 + n, file mkw-vma-<pid>-900100+n.json). A map is built
++    // on the heap (about 1 KB an allocation) on this thread: its cost is measured before its
++    // numbers are used. Here, on the GPU thread, which owns the allocator, as the two maps above.
++    static const u64 map_every_s = [] {
++        const char* const value = std::getenv("EDEN_UP_MEM_MAP_EVERY_S");
++        if (value == nullptr || value[0] == '\0') {
++            return u64{0};
++        }
++        u64 s = 0;
++        for (const char* digit = value; *digit != '\0'; ++digit) {
++            if (*digit < '0' || *digit > '9') {
++                return u64{0};
++            }
++            s = s * 10 + static_cast<u64>(*digit - '0');
++            if (s > 3600) {
++                return u64{0};
++            }
++        }
++        return s;
++    }();
++    if (map_every_s != 0) [[unlikely]] {
++        static const u32 map_files = [] {
++            const char* const value = std::getenv("EDEN_UP_MEM_MAP_EVERY_MAX");
++            const u64 n = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ULL;
++            return static_cast<u32>(n != 0 && n <= 100 ? n : 12);
++        }();
++        static u32 map_lines = 0;
++        static std::chrono::steady_clock::time_point map_last{};
++        const auto now = std::chrono::steady_clock::now();
++        if (map_lines == 0 || now - map_last >= std::chrono::seconds(map_every_s)) {
++            ++map_lines;
++            map_last = now;
++            const u64 slack = blocks > used ? blocks - used : 0;
++            struct PoolText {
++                char text[48];
++            };
++            const auto pool_text = [this](Device::SeparatePool kind) {
++                u64 pool_blocks = 0, pool_used = 0;
++                device.AddSeparatePoolUsage(kind, pool_blocks, pool_used);
++                PoolText out{};
++                std::snprintf(out.text, sizeof(out.text), "%llu/%llu/%llu",
++                              static_cast<unsigned long long>(pool_blocks >> 20),
++                              static_cast<unsigned long long>(pool_used >> 20),
++                              static_cast<unsigned long long>(
++                                  (pool_blocks - (std::min)(pool_used, pool_blocks)) >> 20));
++                return out;
++            };
++            const PoolText buffer_text = pool_text(Device::SeparatePool::DeviceBuffers);
++            const PoolText sparse_text = pool_text(Device::SeparatePool::SparsePages);
++            const PoolText trimmed_text = pool_text(Device::SeparatePool::TrimmedImages);
++            char heap_text[400] = "not available";
++#if VIDEO_CORE_CENSUS_FRONT
++            if (eden_heap_page_map != nullptr) {
++                eden_heap_page_map(heap_text, sizeof(heap_text));
++            }
++#endif
++            bool can_map = false;
++#if VIDEO_CORE_CENSUS_FRONT
++            can_map = eden_vma_probe != nullptr && map_lines <= map_files;
++#endif
++            std::fprintf(stderr,
++                         "EDEN_UP_MEM_MAP_EVERY %u: vma blocks %llu MiB, used %llu, slack %llu; "
++                         "separate pools (MiB blocks/used/slack): buffers %s, sparse pages %s, "
++                         "trimmed images %s; heap %s%s\n",
++                         map_lines, static_cast<unsigned long long>(blocks >> 20),
++                         static_cast<unsigned long long>(used >> 20),
++                         static_cast<unsigned long long>(slack >> 20), buffer_text.text,
++                         sparse_text.text, trimmed_text.text, heap_text,
++                         can_map ? "; map: the MKW_VMA_MAP line below" : "");
++#if VIDEO_CORE_CENSUS_FRONT
++            if (can_map) {
++                eden_vma_probe(800100U + map_lines);
++            }
++#endif
++        }
++    }
+ }
+ 
+ bool TextureCacheRuntime::CanDownloadMsaa(const VideoCommon::ImageInfo& info) const {

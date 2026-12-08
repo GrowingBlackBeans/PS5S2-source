@@ -817,6 +817,54 @@ void eden_heap_page_usage(size_t *free_pages, size_t *idle_arenas, size_t *live)
   *live = total > 0 ? (size_t)total : 0;
 }
 
+/* GrowingBlackBeans, a186-gbb5 (8 Dec 2026; register row S1, phase 6 gap 8). The heap's committed 2 MiB
+ * pages by how full they are, from the same per-page live bytes as eden_heap_page_usage (always kept):
+ * empty, under 5%, 5-25%, 25-50%, 50-90%, 90% and over, each as pages and the MiB live in them, for an
+ * arena's pages and the rest. A page a few small blocks keep is "pinned": the heap can't give it back.
+ * Read-only, no lock, no allocation; printed by EDEN_UP_MEM_MAP_EVERY_S (vk_texture_cache.cpp). */
+void eden_heap_page_map(char *out, size_t room) {
+  static const long edges[5] = {(long)EDEN_HEAP_ARENA_SIZE / 20, (long)EDEN_HEAP_ARENA_SIZE / 4,
+                                (long)EDEN_HEAP_ARENA_SIZE / 2, (long)EDEN_HEAP_ARENA_SIZE / 10 * 9, 0};
+  unsigned long long pages[2][6] = {{0}}, live[2][6] = {{0}};
+  if (atomic_load_explicit(&ps5_heap_state, memory_order_acquire) == 2) {
+    const uintptr_t base = (uintptr_t)ps5_heap_base;
+    const unsigned used = atomic_load_explicit(&eden_heap_pieces_used, memory_order_acquire);
+    for (unsigned piece = 0; piece < used && piece < EDEN_HEAP_PIECES; ++piece) {
+      if (atomic_load_explicit(&eden_heap_piece_state[piece], memory_order_relaxed) != 0)
+        continue;
+      const uintptr_t start = base + ((uintptr_t)piece << EDEN_HEAP_PIECE_SHIFT);
+      const uintptr_t end = start + EDEN_HEAP_PIECE_SIZE;
+      for (uintptr_t page = (start + EDEN_HEAP_ARENA_SIZE - 1u) & ~(uintptr_t)(EDEN_HEAP_ARENA_SIZE - 1u);
+           page + EDEN_HEAP_ARENA_SIZE <= end; page += EDEN_HEAP_ARENA_SIZE) {
+        const uintptr_t slot = eden_heap_slot((const void *)page);
+        if (slot >= EDEN_HEAP_SLOTS)
+          continue;
+        const long bytes = atomic_load_explicit(&eden_page_live[slot], memory_order_relaxed);
+        const int arena = atomic_load_explicit(&eden_heap_slots[slot], memory_order_relaxed) != NULL;
+        int bin = 0;
+        if (bytes > 0) {
+          bin = 1;
+          while (bin < 5 && bytes >= edges[bin - 1])
+            ++bin;
+        }
+        ++pages[arena][bin];
+        live[arena][bin] += bytes > 0 ? (unsigned long long)bytes : 0;
+      }
+    }
+  }
+  static const char *const names[6] = {"empty", "lt5", "5_25", "25_50", "50_90", "ge90"};
+  size_t at = 0;
+  for (int arena = 0; arena < 2 && at < room; ++arena) {
+    int n = snprintf(out + at, room - at, "%s%s", arena ? "; arena pages" : "space pages", "");
+    at += n > 0 ? (size_t)n : 0;
+    for (int bin = 0; bin < 6 && at < room; ++bin) {
+      n = snprintf(out + at, room - at, " %s=%llu/%llu", names[bin], pages[arena][bin], live[arena][bin] >> 20);
+      at += n > 0 ? (size_t)n : 0;
+    }
+  }
+  if (room) out[room - 1] = 0;
+}
+
 /* ---- the heap's own spaces ---- */
 
 enum { EDEN_HEAP_MALLOC, EDEN_HEAP_CALLOC, EDEN_HEAP_ALIGNED };

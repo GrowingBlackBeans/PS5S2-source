@@ -8,7 +8,7 @@
 // console/eglantine-tools/sample-report.py with the build's llvm-pie.elf).
 //
 // Windows start in two ways:
-// - EDEN_SAMPLE_THREADS=GPUBack,GPU (names from kWorkerNames). Unset or empty: no planned windows,
+// - EDEN_SAMPLE_THREADS=GPUBack,GPU,VulkanWorker (names from kWorkerNames). Unset or empty: no planned windows,
 //   as before. EDEN_SAMPLE_START_S (default 90) counts from the first GPU or GPUBack thread, so from
 //   the game's boot; EDEN_SAMPLE_COUNT is the samples per window (default 6000, about 30 s);
 //   EDEN_SAMPLE_ROUNDS (default 2): each listed thread gets one window per round, in turn.
@@ -51,9 +51,12 @@ inline std::array<Sample, 8192> samples{};  // 6 MiB, a little less than the 163
 inline std::atomic<unsigned long long> sample_count{}, state{};
 inline uintptr_t stack_low{}, stack_high{};
 struct Worker { std::atomic<pthread_t> thread{}; uintptr_t low{}, high{}; };
-// 0-5 CPUCore_N, 6 GPU (the split's front), 7 GPUBack (the split's back).
+// 0-5 CPUCore_N, 6 GPU (the split's front), 7 GPUBack (the split's back), 8 VulkanWorker (the thread
+// that records the back's command chunks into Vulkan command buffers; added for a186-gbb5, 8 Dec 2026,
+// register row F5: appended so the indices above keep their meaning for logs/mkw-profile-arm.txt).
 constexpr const char* kWorkerNames[] = {"CPUCore_0", "CPUCore_1", "CPUCore_2", "CPUCore_3",
-                                        "CPUCore_4", "CPUCore_5", "GPU",       "GPUBack"};
+                                        "CPUCore_4", "CPUCore_5", "GPU",       "GPUBack",
+                                        "VulkanWorker"};
 constexpr unsigned kWorkerCount = sizeof(kWorkerNames) / sizeof(kWorkerNames[0]);
 inline std::array<Worker, kWorkerCount> workers{};
 // The worker being sampled; kWorkerCount: none, and the handler ignores the signal.
